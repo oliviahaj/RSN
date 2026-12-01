@@ -223,14 +223,14 @@ subplot_traj <- trees.2 %>%
 
 tree.subplot2 <- left_join(tree.subplot, subplot_traj)
 
-ggplot(tree.subplot, aes(PLOT, dens))+
-  geom_point()+
-  theme_bw()+
-  facet_wrap(~Year)
-ggplot(tree.subplot, aes(PLOT,biomass_m2))+
-  geom_point()+
-  theme_bw()+
-  facet_wrap(~Year)
+# ggplot(tree.subplot, aes(PLOT, dens))+
+#   geom_point()+
+#   theme_bw()+
+#   facet_wrap(~Year)
+# ggplot(tree.subplot, aes(PLOT,biomass_m2))+
+#   geom_point()+
+#   theme_bw()+
+#   facet_wrap(~Year)
 
 # join subplot
 tree.combo <- left_join(tree.subplot2, tree.sum)
@@ -1013,3 +1013,13 @@ ggplot(pred, aes(age0, estimate, colour = factor(decid0), fill = factor(decid0))
        colour = "Deciduous", fill = "Deciduous") +
   theme_bw(base_size = 14) +
   theme(panel.grid = element_blank()) 
+
+
+
+ggplot(comp.n3, aes(Decid_Broad_n_t2 - Decid_Broad_n_t1, Conifer_n_t2-Conifer_n_t1, color = age_class))+
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0)+
+  theme_bw(base_size = 14) +
+  theme(panel.grid = element_blank()) +
+  geom_vline(xintercept = 0)+
+  facet_wrap(~age_class)
