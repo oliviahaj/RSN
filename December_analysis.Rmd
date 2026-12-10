@@ -1,0 +1,1512 @@
+---
+title: "Dec7_Analysis"
+author: "OLH"
+date: "2026-12-07"
+output:
+  bookdown::html_document2:
+    code_folding: hide
+    toc: true
+    toc_depth: 4
+    toc_float: true
+    collapsed: true
+    theme: spacelab
+    fig_caption: true
+    number_sections: false
+---
+# Setup
+<style>h1 {font-size: 24pt; } h2 {font-size: 20pt; } h3 {font-size: 18pt; } h4 {font-size: 16pt; } h5 {font-size: 14pt; } h6 {font-size: 12pt; } </style> 
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, dpi = 600, progress = FALSE, cache = FALSE, fig.align="center", out.width = "100%")
+
+options(repos = c(CRAN = "http://cran.rstudio.com"))
+if (!require("pacman")) install.packages("pacman")
+pacman::p_load(tidyverse, googledrive, broom, supportR, lubridate,  gt, data.table, readxl, corrplot, car, emmeans,knitr, cowplot, lightbox)
+
+# Clear environment + collect garbage
+rm(list = ls()); gc()
+
+# create a negate function
+`%!in%` = Negate(`%in%`)
+
+```
+
+# Read in and prep RSN data
+```{r}
+## Inventory data
+trees <- read.csv("/Users/olhajek/Desktop/RSN/RSN_proj/Data/harmonized/RSN_CAFI_merged.csv")
+
+## Tree ages## Tree agesdb_has_table()
+ages <- read.csv("/Users/olhajek/Desktop/RSN/RSN_proj/Data/harmonized/continuous_tree_ages.csv") 
+
+# some data cleaning
+qaqc <- trees %>%
+  filter(QAQC_Action %in% c("Flag_LastObsExtremeDip",
+                            # going to keep this code in right now, but not quite how this code is fully being populated
+                            # "Flag_NewGrowth_Maybe?", 
+                            "Flag_LastObs_SpeciesGrowthSpike"))
+
+qaqctrees <- trees %>%
+  filter(UniqueID %in% qaqc$UniqueID)
+
+trees.2 <- trees %>%
+  filter(UniqueID %!in% qaqc$UniqueID) %>%
+  # this is a single observation that is in the wrong year and doesn't seem quite right
+  filter(UniqueID != "WCM2_14_2939") %>%
+  # fix CAFI HERE for now
+  mutate(DBH = ifelse(Network == "CAFI", DBH * 2.54, DBH)) %>%
+  filter(Network == "RSN")
+```
+
+# Allometry Equations
+```{r}
+#FUNCTIONS FOR TREE ALLOMETRY 
+#Above DBH trees used in Alexander et al. 2012, equations from Yarie et al. 2007, function based on species and DBH (cm) measurement; output in g/tree
+allom.dbh <- function(x, y) {
+  treebiomass <- numeric(length(x)) 
+  for (i in seq_along(x)) {
+    if (x[i] == "BETNEO") {
+      a <- 164.18
+      b <- 2.29
+    } else if (x[i] == "PICGLA") {
+      a <- 96.77
+      b <- 2.40
+      # Making PICEA use the PICGLA allometry equations b/c PICEA is only at one site and no PICMAR recorded there, only PICMAR
+    } else if (x[i] == "PICEA") {
+      a <- 96.77
+      b <- 2.40
+    } else if (x[i] == "PICMAR") {
+      a <- 271.46
+      b <- 1.84
+    } else if (x[i] == "POPTRE") {
+      a <- 134.10
+      b <- 2.26
+    } else if (x[i] == "POPBAL") {
+      a <- 133.71
+      b <- 2.29
+    } else if (x[i] == "LARLAR") {
+      a <- 10^2.648
+      b <- 0.715
+    } else {
+      a <- NA
+      b <- NA
+    }
+    treebiomass[i] <- a * ((y[i])^b)
+  }
+  return(treebiomass) 
+}
+
+```
+
+
+# Site-level summary
+
+```{r}
+# decid vs. conifer set up
+decid <- c("POPTRE", "BETNEO", "POPBAL")
+
+# create a dataframe that has the deciduous index, plot and age
+# for sites that only have one interval, need
+# live trees
+tree.summary.species <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH)) %>%
+  left_join(ages) %>%
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid_Broad", "Conifer")) %>%
+  filter(DA!=0) %>%
+  mutate(area.sampled = Plot.Area.M2 * sampled_plots_period, 
+         BA = 0.00007854 * (DBH)^2) %>%
+  group_by(func_gp,Year, PLOT, area.sampled) %>%
+  summarize(n = n(), mean_dbh = mean(DBH, na.rm = T), sd_dbh = sd(DBH, na.rm=T), se_dbh = sd(DBH, na.rm = T)/sqrt(n()), 
+            ba = sum(BA, na.rm = T), mean_above_bio = sum(above_dbh_biomass, na.rm = TRUE)) %>%  
+  ungroup() %>%
+  mutate(across(where(is.numeric), \(x) replace_na(x, 0))) %>%
+  mutate(dens = n/area.sampled, ba_m2 = ba/area.sampled, agb_m2 = mean_above_bio/area.sampled) %>%
+  pivot_wider(id_cols = c(Year, PLOT, area.sampled),
+              names_from = func_gp,
+              values_from = c(dens, mean_dbh, se_dbh, sd_dbh, ba_m2, agb_m2),
+              names_glue = "{func_gp}_{.value}") %>%
+  mutate(across(ends_with(c("_dens", "_ba_m2", "mean_dbh", "se_dbh","sd_dbh", "agb_m2")), ~replace_na(.x, 0))) 
+
+tree.summary <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH)) %>%
+  left_join(ages) %>%
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid_Broad", "Conifer")) %>%
+  filter(DA!=0) %>%
+  mutate(area.sampled = Plot.Area.M2 * sampled_plots_period, 
+         BA = 0.00007854 * (DBH)^2) %>%
+  group_by(Year, PLOT, area.sampled) %>%
+  summarize(n = n(), mean_dbh = mean(DBH, na.rm = T), se_dbh = sd(DBH, na.rm = T)/sqrt(n()),sd_dbh = sd(DBH, na.rm=T), 
+            ba = sum(BA, na.rm = T), mean_above_bio = sum(above_dbh_biomass, na.rm = TRUE)) %>%  
+  ungroup() %>%
+  mutate(across(where(is.numeric), \(x) replace_na(x, 0))) %>%
+  mutate(dens = n/area.sampled, ba_m2 = ba/area.sampled, agb_m2 = mean_above_bio/area.sampled) %>%
+  select(-c(n, ba, mean_above_bio))
+
+tree.sum <- left_join(tree.summary, tree.summary.species) %>%
+  mutate(across(where(is.numeric), \(x) replace_na(x, 0))) %>%
+  #Calculate relative deciduous density, relative deciduous biomass, and deciduous index
+  mutate(rel_dens_decid = Decid_Broad_dens/dens, 
+         rel_biomass_decid = Decid_Broad_agb_m2/agb_m2, 
+         decid.index.msq = (rel_dens_decid + rel_biomass_decid)/2) %>%
+  left_join(ages) %>%
+  mutate(age2 = Year - age) %>%
+  filter(Network == "RSN")
+
+# glimpse(tree.sum)
+site.yr <- tree.sum %>%
+  select(-c(no_subp, sample.rd, sample.yr, sampled_plots, sampled_plots_period, notes_samplingarea)) %>%
+  mutate(min_age = Year - min_ty, min_age = ifelse(is.na(min_age), age2, min_age)) %>%
+  filter(Network == "RSN")
+
+```
+
+# RSN Prelim Viz
+- it doesn't really seem to make a difference depending on the age used (i.e., min, max, mean)
+- excluding CAFI right now
+```{r}
+# glimpse(site.yr)
+
+pal <- c("#1b4d3e", "#7fa37a", "#e8d9a0", "#d4a017", "#b5651d")
+ggplot(site.yr, aes(age2, Conifer_dens, color = decid.index.msq, group = PLOT, shape = Network))+
+  geom_point()+
+  geom_line() +
+  scale_color_gradientn(colours = pal, limits = c(0, 1),
+                       breaks = c(0, 0.5, 1),
+                       labels = c("Conifer", "Mixed", "Deciduous"),
+                       name = "Plot") +
+  theme_bw()
+
+ggplot(site.yr, aes(age2, Decid_Broad_dens, color = decid.index.msq, group = PLOT, shape = Network))+
+  geom_point()+
+  geom_line() +
+  scale_color_gradientn(colours = pal, limits = c(0, 1),
+                       breaks = c(0, 0.5, 1),
+                       labels = c("Conifer", "Mixed", "Deciduous"),
+                       name = "Plot") +
+  theme_bw()
+
+
+ggplot(site.yr, aes(min_age, Conifer_mean_dbh, color = decid.index.msq, group = PLOT, shape = Network))+
+  geom_point()+
+  geom_line() +
+  scale_color_gradientn(colours = pal, limits = c(0, 1),
+                       breaks = c(0, 0.5, 1),
+                       labels = c("Conifer", "Mixed", "Deciduous"),
+                       name = "Plot") +
+  theme_bw()
+
+ggplot(site.yr, aes(age2, Decid_Broad_mean_dbh, color = decid.index.msq, group = PLOT, shape = Network))+
+  geom_point()+
+  geom_line() +
+  scale_color_gradientn(colours = pal, limits = c(0, 1),
+                       breaks = c(0, 0.5, 1),
+                       labels = c("Conifer", "Mixed", "Deciduous"),
+                       name = "Plot") +
+  theme_bw()
+
+ggplot(site.yr, aes(min_age, Conifer_agb_m2, color = decid.index.msq, group = PLOT, shape = Network))+
+  geom_point()+
+  geom_line() +
+  scale_color_gradientn(colours = pal, limits = c(0, 1),
+                       breaks = c(0, 0.5, 1),
+                       labels = c("Conifer", "Mixed", "Deciduous"),
+                       name = "Plot") +
+  theme_bw()
+
+ggplot(site.yr, aes(age2, Decid_Broad_agb_m2, color = decid.index.msq, group = PLOT, shape = Network))+
+  geom_point()+
+  geom_line() +
+  scale_color_gradientn(colours = pal, limits = c(0, 1),
+                       breaks = c(0, 0.5, 1),
+                       labels = c("Conifer", "Mixed", "Deciduous"),
+                       name = "Plot") +
+  theme_bw()
+
+ggplot(site.yr, aes(age2, rel_dens_decid, color = decid.index.msq, group = PLOT, shape = Network))+
+  geom_point()+
+  geom_line() +
+  scale_color_gradientn(colours = pal, limits = c(0, 1),
+                       breaks = c(0, 0.5, 1),
+                       labels = c("Conifer", "Mixed", "Deciduous"),
+                       name = "Plot") +
+  theme_bw()
+
+ggplot(site.yr, aes(age2, rel_biomass_decid, color = decid.index.msq, group = PLOT, shape = Network))+
+  geom_point()+
+  geom_line() +
+  scale_color_gradientn(colours = pal, limits = c(0, 1),
+                       breaks = c(0, 0.5, 1),
+                       labels = c("Conifer", "Mixed", "Deciduous"),
+                       name = "Plot") +
+  theme_bw()
+
+ggplot(site.yr, aes(Conifer_dens, Decid_Broad_dens, color = age2)) +
+  geom_point(alpha = 0.7, size = 2) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_color_viridis_c(trans = "log10", option = "plasma", end = 0.9,
+                        name = "Stand age (yr)") +
+  theme_bw() +
+  facet_wrap(~ sample.pd)
+
+ggplot(data = subset(site.yr, site.yr$sample.pd %in% c(1,3)),aes(Conifer_dens, Decid_Broad_dens, color = age2, group = PLOT, shape = as.factor(sample.pd))) +
+  geom_point(alpha = 0.7, size = 2) +
+  geom_line()+
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_color_viridis_c(trans = "log10", option = "plasma", end = 0.9,
+                        name = "Stand age (yr)") +
+  theme_bw()
+  
+
+site.yr2 <- site.yr %>%
+  filter(Network != "CAFI") %>%
+    mutate(age_class = case_when(
+    age2 < 40 ~ "Young", 
+    age2 > 80 ~ "Mature",
+    TRUE ~ "Intermediate"
+  ))
+
+ggplot(site.yr2, aes(dens, mean_dbh, color = log(age2)))+
+  geom_point(size = 2) +
+  scale_color_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Density (stems/m2)")+
+  ylab("Mean DBH (cm)") 
+
+ggplot(site.yr, aes(age2, dens, fill= rel_dens_decid, shape = Network, group = PLOT))+
+  geom_line(linewidth =0.2, color = "black")+
+  geom_point(size = 2.5, stroke = 1, colour = "white") +
+  scale_shape_manual(values = c(21, 22, 24))+
+  scale_fill_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Stand Age")+
+  ylab("Density (stems/m2)") +
+  xlim(0, 240)+
+  theme(panel.grid = element_blank())+
+  guides(shape = guide_legend(override.aes = list(fill = "grey50", colour = "black")))
+
+ggplot(site.yr, aes(age2, agb_m2, fill = rel_biomass_decid, shape = Network, group = PLOT))+
+  geom_line(linewidth =0.2, color = "black")+
+  geom_point(size = 2.5, stroke = 1, colour = "white") +
+  scale_shape_manual(values = c(21, 22, 24))+
+  scale_fill_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Stand Age")+
+  ylab("AGB (g/m2)") +
+  xlim(0, 240)+
+  theme(panel.grid = element_blank())+
+  guides(shape = guide_legend(override.aes = list(fill = "grey50", colour = "black")))
+
+
+ggplot(site.yr, aes(age2, mean_dbh, fill = rel_dens_decid, shape = Network, group = PLOT))+
+  geom_line(linewidth =0.2, color = "black")+
+  geom_point(size = 2.5, stroke = 1, colour = "white") +
+  scale_shape_manual(values = c(21, 22, 24))+
+  scale_fill_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Stand Age")+
+  ylab("Mean DBH (cm)") +
+  xlim(0, 240)+
+  theme(panel.grid = element_blank())+
+  guides(shape = guide_legend(override.aes = list(fill = "grey50", colour = "black")))
+
+
+ggplot(site.yr, aes(age2, decid.index.msq, fill = rel_dens_decid, shape = Network, group = PLOT))+
+  geom_line(linewidth =0.2, color = "black")+
+  geom_point(size = 2.5, stroke = 1, colour = "white") +
+  scale_shape_manual(values = c(21, 22, 24))+
+  scale_fill_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Stand Age")+
+  ylab("Deciduous Index") +
+  xlim(0, 240)+
+  theme(panel.grid = element_blank())+
+  guides(shape = guide_legend(override.aes = list(fill = "grey50", colour = "black")))
+
+
+ggplot(site.yr, aes(age2, rel_dens_decid, fill = rel_biomass_decid, shape = Network, group = PLOT))+
+  geom_line(linewidth =0.2, color = "black")+
+  geom_point(size = 2.5, stroke = 1, colour = "white") +
+  scale_shape_manual(values = c(21, 22, 24))+
+  scale_fill_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Stand Age")+
+  ylab("Deciduous Density") +
+  xlim(0, 240)+
+  theme(panel.grid = element_blank())+
+  guides(shape = guide_legend(override.aes = list(fill = "grey50", colour = "black")))
+
+
+ggplot(site.yr, aes(age2, Conifer_dens, fill = rel_dens_decid, shape = Network, group = PLOT))+
+  geom_line(linewidth =0.2, color = "black")+
+  geom_point(size = 2.5, stroke = 1, colour = "white") +
+  scale_shape_manual(values = c(21, 22, 24))+
+  scale_fill_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Stand Age")+
+  ylab("Conifer Density") +
+  xlim(0, 240)+
+  theme(panel.grid = element_blank())+
+  guides(shape = guide_legend(override.aes = list(fill = "grey50", colour = "black")))
+
+ggplot(site.yr, aes(age2, Decid_Broad_dens, fill = rel_dens_decid, shape = Network, group = PLOT))+
+  geom_line(linewidth =0.2, color = "black")+
+  geom_point(size = 2.5, stroke = 1, colour = "white") +
+  scale_shape_manual(values = c(21, 22, 24))+
+  scale_fill_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Stand Age")+
+  ylab("Broadleaf Density") +
+  xlim(0, 240)+
+  theme(panel.grid = element_blank())+
+  guides(shape = guide_legend(override.aes = list(fill = "grey50", colour = "black")))
+
+ggplot(site.yr, aes(age2, sd_dbh, fill = rel_dens_decid, shape = Network, group = PLOT))+
+  geom_line(linewidth =0.2, color = "black")+
+  geom_point(size = 2.5, stroke = 1, colour = "white") +
+  scale_shape_manual(values = c(21, 22, 24))+
+  scale_fill_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Stand Age")+
+  ylab("SD of DBH (cm)") +
+  xlim(0, 240)+
+  theme(panel.grid = element_blank())+
+  guides(shape = guide_legend(override.aes = list(fill = "grey50", colour = "black")))
+
+```
+
+# Create RSN demographics dataframe
+
+```{r}
+# create teh dataframe
+trees.3 <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH)) %>%
+  left_join(ages) %>%
+  filter(DA!=0) %>%
+  mutate(area.sampled = Plot.Area.M2 * sampled_plots_period, 
+         BA = 0.00007854 * (DBH)^2)%>%
+  select(Network, PLOT, Year, UniqueID, area.sampled,above_dbh_biomass, BA, DBH, SPECIES)
+
+# need to make sur emissing inventories are accounted for
+#### Need to update so that all of the intervals have a pre....
+# some young sites that don't have a first interval with 0 trees....
+tree.ct <- trees.3 %>%
+  select(PLOT, Year, Network)%>%
+  filter(Network == "RSN") %>%
+  unique()%>%
+  left_join(ages) %>%
+  group_by(PLOT) %>%
+  summarize(n = n(), min_sp = min(sample.pd)) %>%
+  filter(n<3) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D")) %>%
+  filter(!str_detect(PLOT, "M"))
+
+tree.miss <- site.yr%>%
+  filter(PLOT %in% tree.ct$PLOT) %>%
+  mutate(plot.sr2 = paste(PLOT, sample.pd, sep = "_"))
+
+plots <- tree.miss %>%
+  select(PLOT)
+sample.rd <- tree.miss %>%
+  select(sample.pd) %>%
+  unique()
+
+plot.sr <- cross_join(plots, sample.rd) %>%
+  mutate(plot.sr2 = paste(PLOT, sample.pd, sep = "_")) %>%
+  filter(plot.sr2 %!in% tree.miss$plot.sr2) %>%
+  mutate(Year = case_when(
+    sample.pd == 1 ~ 2014, 
+    sample.pd == 3 ~ 2024, 
+    TRUE ~ 2018
+  )) %>%
+  select(-c(plot.sr2, sample.pd)) %>%
+  unique()
+
+# create a dataframe with the intervals
+intervals <- trees.3 |>
+  select(PLOT, Year)  %>%
+  unique()%>%
+  rbind(plot.sr) %>%
+  arrange(PLOT, Year) |>
+  mutate(year0 = lag(Year), .by = c(PLOT)) |>
+  drop_na(year0) 
+
+# create a paired dataframe
+t1 <- intervals %>%
+  inner_join(trees.3 |> rename(year0 = Year, abg1 = above_dbh_biomass, ba1 = BA, dbh1 = DBH), by = c("PLOT","year0"))
+
+t2 <- intervals |> inner_join(trees.3 |> rename(abg2 = above_dbh_biomass, ba2 = BA, dbh2 = DBH),               by = c("PLOT","Year"))
+
+t1 <- t1 |> mutate(in1 = TRUE)
+t2 <- t2 |> mutate(in2 = TRUE)
+
+comp <- full_join(t1, t2, by = c("PLOT","year0", "Year", "UniqueID", "area.sampled")) |>
+  summarise(
+    growth  = sum(abg2 - abg1, na.rm = TRUE),          # survivors only (NA otherwise)
+    recruit = sum(abg2[is.na(abg1)]),                  # ingrowth (incl. its growth)
+    mort    = sum(abg1[is.na(abg2)]),                  # biomass at t1 of trees that died
+    net     = sum(abg2, na.rm = TRUE) - sum(abg1, na.rm = TRUE),
+    dbh_death =mean(dbh1[is.na(dbh2)]),
+    mean_dbh = mean(dbh2, na.rm = T),
+    n_dead     = sum(in1 & is.na(in2), na.rm = TRUE),
+    n_recruit  = sum(is.na(in1) & in2, na.rm = TRUE),
+    n_surv = sum(in1 & in2, na.rm = TRUE),
+    .by = c(PLOT, year0, Year, area.sampled)
+  ) |>
+  right_join(intervals, by = c("PLOT", "year0", "Year")) |>
+  # unit in mg/ha
+   mutate(across(c(growth, recruit, mort, net),
+                \(x) replace_na(x, 0) / area.sampled/100))%>%
+  # unit is stem/ha
+     mutate(across(c(n_surv, n_recruit, n_dead),
+                \(x) replace_na(x, 0) / area.sampled * 10000)) %>%
+  mutate(dbh_death = replace_na(dbh_death, 0)) %>%
+  mutate(
+    interval  = Year - year0,
+    across(c(growth, recruit, mort, net), \(x) x / interval, .names = "{.col}_ann"),
+    across(c(n_recruit, n_dead), \(x) x / interval, .names = "{.col}_ann")) %>%
+  left_join(ages) %>%
+  mutate(age2 = Year - age)
+
+
+comp.sp <- full_join(t1, t2, by = c("PLOT","year0", "Year", "UniqueID", "area.sampled", "SPECIES")) |>
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid", "Spruce")) %>%
+  summarise(
+    growth  = sum(abg2 - abg1, na.rm = TRUE),          # survivors only (NA otherwise)
+    recruit = sum(abg2[is.na(abg1)]),                  # ingrowth (incl. its growth)
+    mort    = sum(abg1[is.na(abg2)]),                  # biomass at t1 of trees that died
+    net     = sum(abg2, na.rm = TRUE) - sum(abg1, na.rm = TRUE),
+    n_dead     = sum(in1 & is.na(in2), na.rm = TRUE),
+    n_recruit  = sum(is.na(in1) & in2, na.rm = TRUE),
+    n_surv = sum(in1 & in2, na.rm = TRUE),
+    dbh_death =mean(dbh1[is.na(dbh2)]),
+    mean_dbh = mean(dbh2, na.rm = T),
+    .by = c(PLOT, year0, Year, area.sampled, func_gp)
+  ) |>
+  right_join(intervals, by = c("PLOT", "year0", "Year")) |>
+   mutate(across(c(growth, recruit, mort, net),
+                \(x) replace_na(x, 0) / area.sampled/100))%>%
+     mutate(across(c(n_surv, n_recruit, n_dead),
+                \(x) replace_na(x, 0) / area.sampled * 10000)) %>%
+  mutate(dbh_death = replace_na(dbh_death, 0)) %>%
+  mutate(
+    interval  = Year - year0,
+    across(c(growth, recruit, mort, net), \(x) x / interval, .names = "{.col}_ann"),
+    across(c(n_recruit, n_dead), \(x) x / interval, .names = "{.col}_ann")) %>%
+  left_join(ages) %>%
+  mutate(age2 = Year - age)
+
+comp.sp.wide <- comp.sp |>
+  select(-c(growth, recruit, mort, net, n_recruit, n_dead)) %>%
+  filter(!is.na(func_gp)) |>                                   # drop empty-subplot rows from right_join
+  pivot_wider(id_cols     = c(PLOT, year0, Year, age2),
+              names_from  = func_gp,
+              values_from = c(growth_ann, recruit_ann, mort_ann, net_ann, dbh_death, mean_dbh, n_surv, n_recruit_ann, n_dead_ann),
+              names_glue  = "{func_gp}_{.value}",
+              values_fill = 0) |>
+  right_join(intervals, by = c("PLOT", "year0", "Year")) 
+```
+
+
+# Read in and prep JFSP Data
+
+```{r}
+library(readxl)
+
+early.seed <- read_excel("/Users/olhajek/Desktop/Understory/boreal_understory2/understory_data/harmonized_data/SeedlNat_2006_2017.xlsx", sheet = "Densities", skip = 5)
+
+jfsp.names <- read.csv("/Users/olhajek/Desktop/Understory/boreal_understory2/understory_data/harmonized_data/jfsp_names.csv")
+
+# glimpse(early.seed)
+# glimpse(jfsp.names)
+
+es.2 <- early.seed %>%
+  mutate(across(where(is.character), ~ na_if(.x, "na"))) %>%
+  type_convert() %>%
+  rename(site = Site) %>%
+  mutate(site = as.integer(site)) %>%
+  left_join(jfsp.names)
+# glimpse(es.2)
+  
+
+seed.2024 <- read.csv('/Users/olhajek/Desktop/Understory/JFSP Seedlings & Understory/Natural Seedling Data - 2017 and 2024/trajectories.2024.clean_all.csv')
+
+# glimpse(es.2)
+# glimpse(seed.2024)
+
+es.24 <- seed.2024 %>%
+  mutate(site_id = paste0(burn, site)) %>%
+  mutate(dens_2024 = coalesce(dens_msq_decid, 0) + coalesce(dens_msq_spruce, 0), 
+         rel_dens_spruce_2024 = dens_msq_spruce/dens_2024) %>%
+  rename(
+    dens_decid_2024 = dens_msq_decid,
+    dens_spruce_2024 = dens_msq_spruce,
+    rel_dens_decid_2024 = rel_dens_decid
+  )
+
+es.3 <- es.2 %>%
+  filter(!is.na(site))%>%
+  mutate(dens_decid_2006 = PB.2006 + TA.2006,
+         dens_spruce_2006 = BS.2006, 
+         dens_decid_2008 = PB.2008 + TA.2008,
+         dens_spruce_2008 = BS.2008, 
+         dens_decid_2011 = PB.2011 + TA.2011,
+         dens_spruce_2011 = BS.2011, 
+         dens_decid_2015 = PB.2015 + TA.2015,
+         dens_spruce_2015 = BS.2015, 
+         dens_decid_2017 = PB.2017 + TA.2017,
+         dens_spruce_2017 = BS.2017, 
+) %>%
+  rename(dens_2006 = Tot.2006, 
+         dens_2008 = Tot.2008,
+         dens_2011 = Tot.2011,
+         dens_2015 = Tot.2015,
+         dens_2017 = Tot.2017,
+         rel_dens_spruce_2006 = `%Spr.06`,
+         rel_dens_spruce_2008 = `%Spr.08`,
+         rel_dens_spruce_2011 = `%Spr.11`,
+         rel_dens_spruce_2015 = `%Spr.15`,
+         rel_dens_spruce_2017 = `%Spr.17`
+         ) %>%
+  mutate(
+         rel_dens_decid_2006 = dens_decid_2006/dens_2006,
+         rel_dens_decid_2008 = dens_decid_2008/dens_2008,
+         rel_dens_decid_2011 = dens_decid_2011/dens_2011,
+         rel_dens_decid_2015 = dens_decid_2015/dens_2015,
+         rel_dens_decid_2017 = dens_decid_2017/dens_2017
+  )%>%
+  select(-c(3:17))
+
+seeds <- left_join(es.3, es.24)
+# glimpse(seeds)
+
+# inidicate which ones are RSN
+
+names <- read.csv('/Users/olhajek/Downloads/RSN_site_names (1).csv') %>%
+  mutate(site_id = str_remove_all(prelimID, "-"))
+
+seeds <- left_join(seeds, names) %>%
+  mutate(RSN = ifelse(is.na(sitename), "No", "Yes"))
+
+```
+
+# Seedling Viz
+
+```{r}
+# glimpse(seeds)
+
+# spruce seedling density over time, grouped by 2024 traj
+spruce.seeds <- seeds %>%
+  select(c(site, SiteType, RSN, traj.24.msq, dens_spruce_2006, dens_spruce_2008, dens_spruce_2011, dens_spruce_2015, dens_spruce_2017, dens_spruce_2024)) %>% 
+  pivot_longer(
+    cols = starts_with("dens_spruce_"),
+    names_to = "year",
+    names_prefix = "dens_spruce_",
+    names_transform = list(year = as.integer),
+    values_to = "spruce_dens"
+  ) %>%
+  filter(year != 2015) 
+
+ggplot(spruce.seeds, aes(year, spruce_dens, group = site, color = RSN)) +
+  geom_line()+
+  theme_bw()+
+  facet_wrap(~traj.24.msq)
+
+ggplot(data = subset(spruce.seeds, spruce.seeds$traj.24.msq == "decid"), aes(year, spruce_dens, group = site, color = RSN)) +
+  geom_line()+
+  theme_bw()+
+  facet_wrap(~traj.24.msq)
+
+
+# decid seedling density over time, grouped by 2024 traj
+decid.seeds <- seeds %>%
+  select(c(site, SiteType, RSN, traj.24.msq, dens_decid_2006, dens_decid_2008, dens_decid_2011, dens_decid_2015, dens_decid_2017, dens_decid_2024)) %>% 
+  pivot_longer(
+    cols = starts_with("dens_decid_"),
+    names_to = "year",
+    names_prefix = "dens_decid_",
+    names_transform = list(year = as.integer),
+    values_to = "decid_dens"
+  ) %>%
+  filter(year != 2015) 
+
+ggplot(decid.seeds, aes(year, decid_dens, group = site, color = RSN)) +
+  geom_line()+
+  theme_bw()+
+  ylim(0, 75)+
+  facet_wrap(~traj.24.msq)
+
+ggplot(data = subset(decid.seeds, decid.seeds$traj.24.msq == "decid"), aes(year, decid_dens, group = site, color = RSN)) +
+  geom_line()+
+  theme_bw()+
+  facet_wrap(~traj.24.msq)
+# decid vs. spruce seedlings colored by 2024 traj
+
+seeds.2006 <- ggplot(seeds, aes(dens_spruce_2006, dens_decid_2006, color = traj.24.msq)) +
+  geom_jitter(width = 0.05, height = 0.05, alpha = 0.6, size = 2) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  theme_bw()
+
+seeds.2008 <- ggplot(seeds, aes(dens_spruce_2008, dens_decid_2008, color = traj.24.msq)) +
+  geom_jitter(width = 0.05, height = 0.05, alpha = 0.6, size = 2) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  theme_bw()
+
+seeds.2011 <- ggplot(seeds, aes(dens_spruce_2011, dens_decid_2011, color = traj.24.msq)) +
+  geom_jitter(width = 0.05, height = 0.05, alpha = 0.6, size = 2) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  theme_bw()
+
+seeds.2017 <- ggplot(seeds, aes(dens_spruce_2017, dens_decid_2017, color = traj.24.msq)) +
+  geom_jitter(width = 0.05, height = 0.05, alpha = 0.6, size = 2) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  theme_bw()
+
+seeds.2024 <- ggplot(seeds, aes(dens_spruce_2024, dens_decid_2024, color = traj.24.msq)) +
+  geom_jitter(width = 0.05, height = 0.05, alpha = 0.6, size = 2) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  theme_bw()
+
+x_max <- seeds %>% select(starts_with("dens_spruce_")) %>% max(na.rm = TRUE)
+y_max <- seeds %>% select(starts_with("dens_decid_")) %>% max(na.rm = TRUE)
+
+brks <- c(0, 1, 10, 100, 1000, 10000)
+
+plots <- list(seeds.2006, seeds.2008, seeds.2011, seeds.2017, seeds.2024) %>%
+  map(~ .x +
+        scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                           limits = c(0, x_max), breaks = brks,
+                           labels = scales::label_comma()) +
+        scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                           limits = c(0, y_max), breaks = brks,
+                           labels = scales::label_comma()) +
+        theme(legend.position = "none"))
+
+leg <- cowplot::get_plot_component(seeds.2006, "guide-box-right", return_all = TRUE)
+
+cowplot::plot_grid(plotlist = c(plots, list(leg)), ncol = 3, align = "hv")
+
+
+seed.dens.combo <- left_join(decid.seeds, spruce.seeds) %>%
+  filter(year %in% c(2006, 2024))
+# glimpse(seed.dens.combo)
+ggplot(seed.dens.combo, aes(spruce_dens, decid_dens, group = site, shape = as.factor(year))) +
+  geom_line()+
+  geom_point(aes(color = as.factor(year))) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  theme_bw() +
+  facet_wrap(~traj.24.msq, scales = "free")
+
+seed.dens.combo <- left_join(decid.seeds, spruce.seeds) %>%
+  filter(year %in% c(2008, 2024))
+# glimpse(seed.dens.combo)
+ggplot(seed.dens.combo, aes(spruce_dens, decid_dens, group = site, shape = as.factor(year))) +
+  geom_line()+
+  geom_point(aes(color = as.factor(year))) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  theme_bw() +
+  facet_wrap(~traj.24.msq, scales = "free")
+
+seed.dens.combo <- left_join(decid.seeds, spruce.seeds) %>%
+  filter(year %in% c(2011, 2024))
+ggplot(seed.dens.combo, aes(spruce_dens, decid_dens, group = site, shape = as.factor(year))) +
+  geom_line()+
+  geom_point(aes(color = as.factor(year))) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  theme_bw() +
+  facet_wrap(~traj.24.msq, scales = "free")
+
+seed.dens.combo <- left_join(decid.seeds, spruce.seeds) %>%
+  filter(year %in% c(2006, 2008))
+ggplot(seed.dens.combo, aes(spruce_dens, decid_dens, group = site, shape = as.factor(year))) +
+  geom_line()+
+  geom_point(aes(color = as.factor(year))) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = c(0, 1, 10, 100, 1000, 10000),
+                     labels = scales::label_comma()) +
+  theme_bw() +
+  facet_wrap(~traj.24.msq, scales = "free")
+
+
+
+```
+
+
+# Outline
+
+Key ideas: relay succession, demographic processes, biomass accumulation, mixing, cohort dynamics
+
+Q1) How do recruitment (JFSP seedling), in-growth (RSN), and mortality (RSN) shape stand composition through post-fire succession?
+
+Q1.1) Does the initial recruitment predict the tree composition twenty years post-fire? 
+
+H1.1.1: Yes, initial recruitment patterns will constrain tree composition twenty years post-fire because there will be limited additional recruitment due to competition and density dependent effects for deciduous species and limited additional seed source for BS. 
+H1.1.2: Deciduous will recruit into tree layer faster than BS, but BS will persist in the understory where it initially established. Thus, most mortality will be in deciduous species due to density dependent effects. 
+
+Q1.2) Is there evidence of relay succession? 
+
+H1.2.1: Yes, there will be an increase in BS/conifer density and contribution of relative biomass over time (although predict that initial recruitment is a prerequisite).
+
+Q1.3) Are compositional changes driven by continued conifer in-growth or by differential patterns of growth and mortality among species?
+
+H1.3.1: Yes, it will be a combination of continued conifer in-growth coupled with declining growth and increased mortality in deciduous species with time. 
+
+
+Q2) What are the ecosystem consequences of these differences in demographic processes over time?
+
+- could integrate with teh flexible power function? 
+
+Q2.1) How do the contribution of demographic processes to biomass accumulation vary based on stand age and composition?
+Q2.2) Are mixed stands more productive? Is there any evidence of overyielding or apparent benefits to mixing? 
+
+
+Analysis Plan:
+
+Q1: RSN data
+
+- Difference in deciduous vs. spruce change colored by age (PLOT)
+
+- AGB and density, and can look mortality and recruitment and net change that incorporates growth. Color by age (maybe decadally?)
+
+- Patterns in deciduous index over time
+- Models for RSN in-growth, net incremenet, and mortality 
+- Can try a flexible power function based on the previous live tree biomass and divide into decid, mixed, and spruce
+  - Other models: in-growth ~ SPECIES * age + density/ba + (1|PLOT) - want to discuss
+  
+Q1: JFSP and RSN Data
+
+- Jill's density figures of spruce and deciduous seedling densities - add in 2022 (all JFSP)
+- Correlation between initial measurements and 2024 measures (all JFSP)
+- Deciduous index, number of spruce, number of decid
+- Correlation between initial seedling vs. final tree measurement (JFSP and RSN - overlapping)
+- Plot of deciduous index in the seedling vs. the tree layer
+  
+Q2:RSN Data 
+
+- visual without necessarily modeling, but pattern sin biomass; maybe can break down into the spruce and deciduous components as well
+- Paired trees - join spruce and hardwoods in the same site/plot - spruce grow mroe when pairing even if environmentally driven - compare?
+
+
+Questions:
+
+- 2024 seedling layer - also include trees that migth be in the tree layer?
+- BFY6
+- Missing trees and how to include
+- Shrinking trees
+
+
+# Q1 - Overall RSN Ingrowth vs. Mortality Patterns
+```{r}
+# glimpse(comp)
+# glimpse(comp.sp.wide)
+
+comp.viz <- comp %>%
+  mutate(age_class = case_when(
+    age2 < 40 ~ "Young", 
+    age2 > 80 ~ "Mature",
+    TRUE ~ "Intermediate"
+  ))
+
+comp.sp.wide.viz <- comp.sp.wide %>%
+  mutate(age_class = case_when(
+    age2 < 40 ~ "Young", 
+    age2 > 80 ~ "Mature",
+    TRUE ~ "Intermediate"
+  ))
+
+comp.sp.viz <- comp.sp %>%
+  mutate(age_class = case_when(
+    age2 < 40 ~ "Young", 
+    age2 > 80 ~ "Mature",
+    TRUE ~ "Intermediate"
+  )) %>%
+  filter(!is.na(func_gp))
+
+comp.sp.wide.viz <- comp.sp.wide.viz |>
+  mutate(age_class = factor(age_class, levels = c("Young", "Intermediate", "Mature")),
+         age2 = ifelse(is.na(age2), Year - 2004, age2),
+         age_bin_num = pmin(floor(age2 / 20) * 20, 120),
+         age_bin = fct_reorder(
+           if_else(age_bin_num == 120, "120+", paste0(age_bin_num, "–", age_bin_num + 19)),
+           age_bin_num)) %>%
+  mutate(sample.yr = ifelse(Year > 2020, "T3", "T2"
+  ))
+
+brks <- c(-1000, -100, -10, -1, 0, 1, 10, 100, 1000)
+
+ggplot(comp.sp.wide.viz, aes(Decid_n_recruit_ann - Decid_n_dead_ann,
+             Spruce_n_recruit_ann - Spruce_n_dead_ann, shape = sample.yr, group = PLOT,
+             color = age_class
+             #color = age_bin
+             )) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_vline(xintercept = 0, color = "grey60") +
+  #geom_point(size = 2.5, alpha = 0.85) +
+  geom_jitter(size = 2.5, alpha = 0.85, width=0.1)+
+  annotate("text", x = -Inf, y =  Inf, label = "Inc. Spruce, Dec. Decid", hjust = -0.1, vjust =  1.5, fontface = "italic") +
+  annotate("text", x =  Inf, y =  Inf, label = "Inc. Spruce, Inc. Decid",  hjust =  1.1, vjust =  1.5, fontface = "italic") +
+  annotate("text", x =  Inf, y = -Inf, label = "Dec. Spruce, Inc. Decid",  hjust =  1.1, vjust = -0.5, fontface = "italic") +
+  annotate("text", x = -Inf, y = -Inf, label = "Dec. Spruce, Dec. Decid",   hjust = -0.1, vjust = -0.5, fontface = "italic") +
+  scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = brks, labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = brks, labels = scales::label_comma()) +
+  #scale_color_viridis_d(option = "viridis", end = 0.9, direction = -1) +
+  scale_color_manual(values = c(Young = "#e0b03c", Intermediate = "#5f9a6e", Mature = "#1b4d3e")) +
+  labs(x = "Decid In-Growth - Death (stems/ha/yr)",
+       y = "Spruce In-Growth - Death (stems/ha/yr)",
+       color = "Stand age (yr)") +
+  theme_bw(base_size = 16) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(color = "grey92", linewidth = 0.3))
+
+
+ggplot(comp.sp.wide.viz, aes(Decid_recruit_ann  - Decid_mort_ann,
+                             Spruce_recruit_ann  - Spruce_mort_ann,
+                             color = age_class)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_vline(xintercept = 0, color = "grey60") +
+  #geom_point(size = 2.5, alpha = 0.85) +
+  geom_jitter(size = 2.5, alpha = 0.85, width=0.1)+
+  annotate("text", x = -Inf, y =  Inf, label = "Inc. Spruce, Dec. Decid", hjust = -0.1, vjust =  1.5, fontface = "italic") +
+  annotate("text", x =  Inf, y =  Inf, label = "Inc. Spruce, Inc. Decid",  hjust =  1.1, vjust =  1.5, fontface = "italic") +
+  annotate("text", x =  Inf, y = -Inf, label = "Dec. Spruce, Inc. Decid",  hjust =  1.1, vjust = -0.5, fontface = "italic") +
+  annotate("text", x = -Inf, y = -Inf, label = "Dec. Spruce, Dec. Decid",   hjust = -0.1, vjust = -0.5, fontface = "italic") +
+  scale_color_manual(values = c(Young = "#e0b03c", Intermediate = "#5f9a6e", Mature = "#1b4d3e")) +
+  labs(x = "Decid Death/rec change in AGB",
+       y = "Spruce Death/rec change in AGB",
+       color = "Age class") +
+  theme_bw(base_size = 16)
+
+ggplot(comp.sp.wide.viz, aes(Decid_net_ann,
+                             Spruce_net_ann,
+                             color = age_class)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_vline(xintercept = 0, color = "grey60") +
+  #geom_point(size = 2.5, alpha = 0.85) +
+  geom_jitter(size = 2.5, alpha = 0.85, width=0.1)+
+  annotate("text", x = -Inf, y =  Inf, label = "Inc. Spruce, Dec. Decid", hjust = -0.1, vjust =  1.5, fontface = "italic") +
+  annotate("text", x =  Inf, y =  Inf, label = "Inc. Spruce, Inc. Decid",  hjust =  1.1, vjust =  1.5, fontface = "italic") +
+  annotate("text", x =  Inf, y = -Inf, label = "Dec. Spruce, Inc. Decid",  hjust =  1.1, vjust = -0.5, fontface = "italic") +
+  annotate("text", x = -Inf, y = -Inf, label = "Dec. Spruce, Dec. Decid",   hjust = -0.1, vjust = -0.5, fontface = "italic") +
+  scale_color_manual(values = c(Young = "#e0b03c", Intermediate = "#5f9a6e", Mature = "#1b4d3e")) +
+  labs(x = "Net Decid change in AGB",
+       y = "Net Spruce change in AGB",
+       color = "Age class") +
+  theme_bw(base_size = 16) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40")+
+  theme(panel.grid = element_blank())
+
+
+ggplot(comp.sp.wide.viz, aes(Decid_growth_ann,
+                             Spruce_growth_ann,
+                             color = age_class, group = PLOT, shape = sample.yr)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_vline(xintercept = 0, color = "grey60") +
+  #geom_point(size = 2.5, alpha = 0.85) +
+ geom_jitter(size = 2.5, alpha = 0.85, width=0.1)+
+  scale_color_manual(values = c(Young = "#e0b03c", Intermediate = "#5f9a6e", Mature = "#1b4d3e")) +
+  labs(x = "Decid Growth (Mg/ha/yr)",
+       y = "Spruce Growth (Mg/ha/yr)",
+       color = "Age class") +
+  theme_bw(base_size = 16) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40")+
+  theme(panel.grid = element_blank())
+
+ggplot(comp.sp.wide.viz, aes(Decid_mort_ann,
+                             Spruce_mort_ann,
+                             color = age_class, group = PLOT, shape = sample.yr)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_vline(xintercept = 0, color = "grey60") +
+  #geom_point(size = 2.5, alpha = 0.85) +
+  geom_jitter(size = 2.5, alpha = 0.85, width=0.1)+
+  scale_color_manual(values = c(Young = "#e0b03c", Intermediate = "#5f9a6e", Mature = "#1b4d3e")) +
+  labs(x = "Decid Mortality (Mg/ha/yr)",
+       y = "Decid Mortality (Mg/ha/yr)",
+       color = "Age class") +
+  theme_bw(base_size = 16) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40")+
+  theme(panel.grid = element_blank())
+
+ggplot(comp.sp.wide.viz, aes(Decid_recruit_ann,
+                             Spruce_recruit_ann,
+                             color = age_class, group = PLOT, shape = sample.yr)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_vline(xintercept = 0, color = "grey60") +
+  #geom_point(size = 2.5, alpha = 0.85) +
+  geom_jitter(size = 2.5, alpha = 0.85, width=0.1)+
+  annotate("text", x = -Inf, y =  Inf, label = "Inc. Spruce, Dec. Decid", hjust = -0.1, vjust =  1.5, fontface = "italic") +
+  annotate("text", x =  Inf, y =  Inf, label = "Inc. Spruce, Inc. Decid",  hjust =  1.1, vjust =  1.5, fontface = "italic") +
+  annotate("text", x =  Inf, y = -Inf, label = "Dec. Spruce, Inc. Decid",  hjust =  1.1, vjust = -0.5, fontface = "italic") +
+  annotate("text", x = -Inf, y = -Inf, label = "Dec. Spruce, Dec. Decid",   hjust = -0.1, vjust = -0.5, fontface = "italic") +
+  scale_color_manual(values = c(Young = "#e0b03c", Intermediate = "#5f9a6e", Mature = "#1b4d3e")) +
+  labs(x = "Decid In-Growth (Mg/ha/yr)",
+       y = "Spruce In-Growth (Mg/ha/yr)",
+       color = "Age class") +
+  theme_bw(base_size = 16) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40")+
+  theme(panel.grid = element_blank())
+
+
+ggplot(comp.sp.wide.viz, aes(Decid_n_dead_ann,
+                             Spruce_n_dead_ann,
+                             color = age_class, group = PLOT, shape = sample.yr)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_vline(xintercept = 0, color = "grey60") +
+  #geom_point(size = 2.5, alpha = 0.85) +
+  geom_jitter(size = 2.5, alpha = 0.85, width=0.1)+
+    scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = brks, labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = brks, labels = scales::label_comma()) +
+  scale_color_manual(values = c(Young = "#e0b03c", Intermediate = "#5f9a6e", Mature = "#1b4d3e")) +
+  labs(x = "Decid Mortality (#stems/ha/yr)",
+       y = "Spruce Mortality (#stems/ha/yr)",
+       color = "Age class") +
+  theme_bw(base_size = 16) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40")+
+  theme(panel.grid = element_blank())
+
+ggplot(comp.sp.wide.viz, aes(Decid_n_recruit_ann,
+                             Spruce_n_recruit_ann,
+                             color = age_class, group = PLOT, shape = sample.yr)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_vline(xintercept = 0, color = "grey60") +
+  #geom_point(size = 2.5, alpha = 0.85) +
+  geom_jitter(size = 2.5, alpha = 0.85, width=0.1)+
+    scale_x_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = brks, labels = scales::label_comma()) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10, sigma = 1),
+                     breaks = brks, labels = scales::label_comma()) +
+  scale_color_manual(values = c(Young = "#e0b03c", Intermediate = "#5f9a6e", Mature = "#1b4d3e")) +
+  labs(x = "Decid In-Growth (#stems/ha/yr)",
+       y = "Spruce In-Growth (#stems/ha/yr)",
+       color = "Age class") +
+  theme_bw(base_size = 16) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40")+
+  theme(panel.grid = element_blank())
+
+
+```
+
+# Q1.1 - initial recruitment predict the tree composition twenty years post-fire? 
+  * Correlation between initial measurements and 2024 measures (all JFSP)
+  ** Deciduous index, number of spruce, number of decid
+  * Correlation between initial seedling vs. final tree measurement (JFSP and RSN - overlapping)
+  * Plot of deciduous index in the seedling vs. the tree layer
+
+## Seedling correlations
+```{r}
+# glimpse(seeds)
+pairs <- tribble(
+  ~x,             ~y,
+  "dens_decid_2006",   "dens_decid_2024",
+  "dens_spruce_2006",     "dens_spruce_2024",
+  "dens_decid_2006",     "biomass_msq_decid",
+  "dens_spruce_2006",  "biomass_msq_spruce",
+  "rel_dens_spruce_2006", "rel_dens_spruce_2024"
+)
+
+seeds <- seeds |>
+  mutate(rel_dens_spruce_2006 = as.numeric(rel_dens_spruce_2006))
+
+
+cors <- pairs |>
+  mutate(test = map2(x, y, \(a, b) cor.test(seeds[[a]], seeds[[b]])),
+         r    = map_dbl(test, "estimate"),
+         lo   = map_dbl(test, \(t) t$conf.int[1]),
+         hi   = map_dbl(test, \(t) t$conf.int[2]),
+         p    = map_dbl(test, "p.value"),
+         pair = paste(x, "×", y))
+
+ggplot(cors, aes(r, fct_reorder(pair, r))) +
+  geom_vline(xintercept = 0, color = "grey60") +
+  geom_pointrange(aes(xmin = lo, xmax = hi)) +
+  labs(x = "Pearson r (95% CI)", y = NULL) +
+  theme_bw()
+
+
+```
+
+## Seedling Models - RSN & JFSP
+```{r}
+
+rsn.seeds <- seeds %>%
+  filter(RSN == "Yes") %>%
+  rename(PLOT = sitename, rel_biomass_decid.s = rel_biomass_decid, decid.index.msq.seed = decid.index.msq) 
+
+
+
+tree.summary.jfsp <- site.yr2 %>%
+  filter(PLOT %in% c(rsn.seeds$PLOT)) %>%
+  filter(Year > 2020) %>%
+  left_join(rsn.seeds)
+
+glimpse(tree.summary.jfsp)
+dens_long <- tree.summary.jfsp %>%
+  transmute(PLOT,
+            seed_spruce = dens_spruce_2006, seed_decid = dens_decid_2006,
+            tree_spruce = Conifer_dens,    tree_decid = Decid_Broad_dens) |>
+  pivot_longer(c(tree_spruce, tree_decid),
+               names_to = "species", names_prefix = "tree_", values_to = "n_tree") %>%
+  mutate(count = round(n_tree * 1200))
+
+library(glmmTMB)
+m <- glmmTMB(count ~ species * (log1p(seed_spruce) + log1p(seed_decid)) + (1 | PLOT),
+             family = nbinom2(), data = dens_long)
+summary(m)
+
+
+pred <- dens_long |>
+  mutate(fit = predict(m, type = "response", re.form = NA) / 1200) |>
+  select(PLOT, species, fit) |>
+  pivot_wider(names_from = species, values_from = fit) |>
+  mutate(total = spruce + decid,
+         p_spruce = spruce / total)
+
+
+```
+
+
+# Power model biomass
+
+```{r}
+
+```
+
+
+# Overyielding - subplot variation
+
+```{r}
+# first identify the mixed plots
+mixed.plot <- site.yr2 %>%
+  filter(decid.index.msq > .2 & decid.index.msq < 0.8)
+
+mixed <- site.yr2 %>%
+  filter(PLOT %in% mixed.plot$PLOT)
+
+# Create subplot deciduous index
+tree.subplot <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH),
+         BA = 0.00007854 * (DBH)^2) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D")) %>%
+  filter(Network == "RSN") %>%
+  filter(DA == 1) %>%
+  group_by(Year, PLOT, SUBP) %>%
+  summarize(biomass = sum(above_dbh_biomass, na.rm = T), ba = sum(BA, na.rm = T), n=n()) %>%
+  ungroup()%>%
+  mutate(biomass_m2_sp = biomass/100, ba_m2_sp = ba/100, dens_sp = n/100) %>%
+  select(-c(biomass, ba, n))
+
+subplot_traj <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH),
+         BA = 0.00007854 * (DBH)^2) %>%
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid_Broad", "Conifer")) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D", "TRM1")) %>%
+  filter(Network == "RSN") %>%
+  filter(DA == 1) %>%
+  group_by(Year, PLOT, SUBP, func_gp) %>%
+  summarize(biomass = sum(above_dbh_biomass), ba = sum(BA), n=n()) %>%
+  ungroup()%>%
+  mutate(biomass_m2_sp = biomass/100, ba_m2_sp = ba/100, dens_sp = n/100) %>%
+  select(-c(biomass, ba, n)) %>%
+  pivot_wider(id_cols = c(Year, PLOT, SUBP),
+              names_from = func_gp,
+              values_from = c(dens_sp, ba_m2_sp, biomass_m2_sp),
+              names_glue = "{func_gp}_{.value}") %>%
+  mutate(across(ends_with(c("_dens_sp", "_ba_m2_sp", "biomass_m2_sp")), ~replace_na(.x, 0))) %>% 
+  mutate(rel_dens_decid = Decid_Broad_dens_sp/(Decid_Broad_dens_sp + Conifer_dens_sp), 
+         rel_biomass_decid = Decid_Broad_biomass_m2_sp/(Decid_Broad_biomass_m2_sp + Conifer_biomass_m2_sp), 
+         decid.index.msq.sp = (rel_dens_decid + rel_biomass_decid)/2) %>%
+  select(-c(rel_dens_decid, rel_biomass_decid)) %>%
+  mutate(decid.index.msq.sp = replace_na(decid.index.msq.sp, 0))%>%
+  select(c(Year, PLOT, SUBP, decid.index.msq.sp)) %>%
+  filter(PLOT %in% mixed$PLOT) %>%
+  left_join(mixed) %>%
+  filter(age2>26)
+
+# summarize the variability
+glimpse(subplot_traj)
+
+sp.sum <- subplot_traj %>%
+  ungroup()%>%
+  group_by(Year, PLOT, decid.index.msq, age2, age_class) %>%
+  summarize(min = min(decid.index.msq.sp), median = median(decid.index.msq.sp), mean=mean(decid.index.msq.sp), max = max(decid.index.msq.sp)) %>%
+  mutate(range = max - min) %>%
+  filter(age2>26)
+
+# range
+ggplot(sp.sum, aes(decid.index.msq, range, color = mean, group = PLOT))+
+  geom_point()+
+  theme_bw(base_size = 16)
+  
+```
+
+## subplot subset
+-not explicitly accounting for age...or spatial structure yet
+```{r}
+SUBP.select <- c(1, 4, 11, 14)
+length(unique(subplot_traj$PLOT))
+
+sp.sum.sub <- subplot_traj %>%
+  ungroup()%>%
+  filter(SUBP %in% SUBP.select) %>%
+  group_by(Year, PLOT, decid.index.msq, age2, age_class) %>%
+  summarize(min = min(decid.index.msq.sp), median = median(decid.index.msq.sp), mean=mean(decid.index.msq.sp), max = max(decid.index.msq.sp)) %>%
+  mutate(range = max - min) %>%
+  filter(age2>26)
+
+# range
+ggplot(sp.sum.sub, aes(decid.index.msq, range, color = mean, group = PLOT))+
+  geom_point()+
+  theme_bw(base_size = 16)
+
+ggplot(sp.sum.sub, aes(min, max, color = decid.index.msq, group = decid.index.msq))+
+  geom_point()+
+  theme_bw(base_size = 16)+
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") 
+
+
+# set up model
+# summary table to get compettion index at subp level
+tree.subplot.overall <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH),
+         BA = 0.00007854 * (DBH)^2) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D", "TRM1")) %>%
+  filter(Network == "RSN") %>%
+  filter(DA == 1) %>%
+  group_by(Year, PLOT, SUBP) %>%
+  summarize(biomass = sum(above_dbh_biomass, na.rm = T), ba = sum(BA, na.rm = T), n=n()) %>%
+  ungroup()%>%
+  mutate(biomass_m2 = biomass/100, ba_m2 = ba/100, dens= n/100)  %>%
+  ungroup() %>%
+  select(-c(biomass,ba,n))
+
+tree.subplot.model <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH),
+         BA = 0.00007854 * (DBH)^2) %>%
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid_Broad", "Conifer")) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D", "TRM1")) %>%
+  filter(Network == "RSN") %>%
+  filter(DA == 1) %>%
+  group_by(Year, PLOT, SUBP, func_gp) %>%
+  summarize(biomass = sum(above_dbh_biomass, na.rm = T), ba = sum(BA, na.rm = T), n=n()) %>%
+  ungroup()%>%
+  mutate(biomass_m2_sp = biomass/100, ba_m2_sp = ba/100, dens_sp = n/100)  %>%
+  filter(PLOT %in% sp.sum$PLOT) %>%
+  ungroup()%>%
+  #filter(SUBP %in% SUBP.select) %>%
+  left_join(tree.subplot.overall) %>%
+  # create a prop of total
+  mutate(sub_comp = ba_m2_sp/ba_m2) %>%
+  mutate(comp_plot = mean(sub_comp), .by = PLOT) %>%
+  mutate(comp_within = sub_comp - comp_plot) %>%
+  filter(func_gp == "Conifer") 
+
+glimpse(tree.subplot.model)
+# Set up the trees to calculate teh RGR for each tree
+
+# create a paired dataframe
+comp.sp.subplot <- full_join(t1, t2, by = c("PLOT", "year0", "Year", "UniqueID", "area.sampled", "SPECIES")) |>
+  mutate(
+    growth  = abg2 - abg1, 
+    SUBP = as.integer(str_split_i(UniqueID, "_", 2))
+  ) %>%
+  mutate(
+    interval  = Year - year0,
+    across(c(growth), \(x) x / interval, .names = "{.col}_ann")) %>%
+  filter(!is.na(growth)) %>%
+  filter(PLOT%in% sp.sum$PLOT) %>%
+  filter(growth > 0)%>%
+  #mutate(growth = ifelse(growth = 0, 0.001, growth))%>%
+  mutate(rgr = log(growth)) %>%
+  filter(SPECIES %in% c("BETNEO", "POPTRE", "PICMAR")) %>%
+  left_join(tree.subplot.model) %>%
+  select(-n) %>%
+  left_join(ages) %>%
+  #filter(SUBP %in% SUBP.select) %>%
+  mutate(sample.pd = as.factor(sample.pd)) %>%
+   mutate(ba_sp_sub  = sum(ba1[SPECIES == "PICMAR"], na.rm = TRUE),
+         ba_tot_sub = sum(ba1, na.rm = TRUE),
+         .by = c(PLOT, SUBP, sample.pd)) |>
+  mutate(comp_nbr = if_else(ba_tot_sub - ba1 > 0,
+                            (ba_sp_sub - if_else(SPECIES == "PICMAR", ba1, 0)) / (ba_tot_sub - ba1),
+                            NA_real_))
+
+
+
+ggplot(comp.sp.subplot, aes(comp_within, rgr, color = SPECIES))+
+  geom_point(alpha = 0.8)+
+  theme_bw()+
+  facet_wrap(~SPECIES)
+
+
+# MODEL 
+library(lmerTest)
+library(lme4)
+m <- lmer(rgr ~ SPECIES * (comp_within + comp_plot) + log(dbh1) + sample.pd +
+            (1 | PLOT) + (1 | PLOT:SUBP) + (1 | UniqueID),
+          data = comp.sp.subplot)
+summary(m)
+
+library(performance)
+library(DHARMa)
+
+check_model(m, check = c("qq", "normality", "homogeneity", "linearity", "reqq"))
+
+sim <- simulateResiduals(m)
+plot(sim)               # QQ + residual vs predicted, with tests
+
+
+lattice::qqmath(ranef(m))   # random effects should be roughly normal
+
+mf <- model.frame(m)
+
+plotResiduals(sim, form = mf$`log(dbh1)`)
+plotResiduals(sim, form = mf$comp_within)
+plotResiduals(sim, form = mf$SPECIES)
+
+m2 <- update(m, . ~ . - log(dbh1) + SPECIES * splines::ns(log(dbh1), df = 3))
+summary(m2)
+
+AIC(update(m, REML = FALSE), update(m2, REML = FALSE))
+sim2 <- simulateResiduals(m2)
+plotResiduals(sim2, form = model.frame(m2)$`log(dbh1)`)
+
+
+emmeans::emtrends(m2, ~ SPECIES, var = "comp_within")
+
+library(ggeffects)
+
+pr <- ggpredict(m2, terms = c("comp_within [-0.4:0.4 by=0.02]", "SPECIES"))
+
+# trim each species' line to the composition range it actually occurs in
+rng <- model.frame(m2) |>
+  summarise(lo = min(comp_within), hi = max(comp_within), .by = SPECIES)
+
+pr |>
+  as_tibble() |>
+  rename(SPECIES = group) |>
+  left_join(rng, by = "SPECIES") |>
+  filter(x >= lo, x <= hi) |>
+  ggplot(aes(x * 100, predicted, color = SPECIES, fill = SPECIES)) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  scale_color_manual(values = c(BETNEO = "#e0b03c", PICMAR = "#1b4d3e", POPTRE = "#8fb3d9"),
+                     aesthetics = c("color", "fill")) +
+  labs(x = "Spruce share relative to plot mean (percentage points)",
+       y = "Predicted growth (rgr)", color = NULL, fill = NULL) +
+  theme_bw(base_size = 14)
+
+
+# testing neighbor effect
+comp.sp.subplot <- comp.sp.subplot |>
+  mutate(comp_nbr_plot = mean(comp_nbr, na.rm = TRUE), .by = c(PLOT, sample.pd)) |>
+  mutate(comp_nbr_within = comp_nbr - comp_nbr_plot)
+
+m3 <- update(m2, . ~ . - SPECIES:comp_within - comp_within - SPECIES:comp_plot - comp_plot +
+                     SPECIES * (comp_nbr_within + comp_nbr_plot))
+summary(m3)
+
+emmeans::emtrends(m3, ~ SPECIES, var = "comp_nbr_within")
+# Do species differ in their slopes?
+emtrends(m3, pairwise ~ SPECIES, var = "comp_nbr_within")
+
+m4 <- update(m3, . ~ . - SPECIES:comp_nbr_within)
+
+anova(update(m3, REML = FALSE), update(m4, REML = FALSE))   # LRT for the interaction
+emtrends(m4, ~ 1, var = "comp_nbr_within")                 # the common slope
+
+
+#visualization
+slopes <- bind_rows(
+  emtrends(m3, ~ SPECIES, var = "comp_nbr_within") |> as_tibble() |>
+    rename(est = comp_nbr_within.trend) |> mutate(scale = "Within plot"),
+  emtrends(m3, ~ SPECIES, var = "comp_nbr_plot") |> as_tibble() |>
+    rename(est = comp_nbr_plot.trend) |> mutate(scale = "Between plots")
+) |>
+  mutate(across(c(est, asymp.LCL, asymp.UCL), \(x) x / 10))
+
+ggplot(slopes, aes(est, SPECIES, color = scale)) +
+  geom_vline(xintercept = 0, color = "grey60") +
+  geom_pointrange(aes(xmin = asymp.LCL, xmax = asymp.UCL),
+                  position = position_dodge(width = 0.5), size = 0.6) +
+  scale_color_manual(values = c("Within plot" = "black", "Between plots" = "grey60")) +
+  labs(x = "Change in growth per +10 pts spruce among neighbors (95% CI)",
+       y = NULL, color = NULL) +
+  theme_bw(base_size = 14) +
+  theme(legend.position = "top")
+
+pr <- ggeffects::ggpredict(m3, terms = c("comp_nbr_within [-0.5:0.5 by=0.02]", "SPECIES"))
+
+rng <- model.frame(m3) |>
+  summarise(lo = quantile(comp_nbr_within, 0.025), hi = quantile(comp_nbr_within, 0.975), .by = SPECIES)
+
+as_tibble(pr) |>
+  rename(SPECIES = group) |>
+  left_join(rng, by = "SPECIES") |>
+  filter(x >= lo, x <= hi) |>
+  ggplot(aes(x * 100, predicted, color = SPECIES, fill = SPECIES)) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  scale_color_manual(values = c(BETNEO = "#e0b03c", PICMAR = "#1b4d3e", POPTRE = "#8fb3d9"),
+                     labels = c("Birch", "Black spruce", "Aspen"),
+                     aesthetics = c("color", "fill")) +
+  labs(x = "Spruce share of neighbors relative to plot mean (pts)",
+       y = "Predicted growth", color = NULL, fill = NULL) +
+  theme_bw(base_size = 14)
+
+# How are plots spread along the composition gradient?
+model.frame(m3) |> distinct(PLOT, sample.pd, comp_nbr_plot) |> arrange(comp_nbr_plot)
+
+
+comp.sp.subplot <- comp.sp.subplot |>
+  mutate(comp_site   = mean(comp_nbr, na.rm = TRUE), .by = PLOT) |>               # time-invariant site mean
+  mutate(comp_pdplot = mean(comp_nbr, na.rm = TRUE), .by = c(PLOT, sample.pd)) |>
+  mutate(comp_time   = comp_pdplot - comp_site,                                  # plot's shift over time
+         comp_within = comp_nbr - comp_pdplot)                                   # subplot vs plot, same period
+
+m_split <- update(m3, . ~ . - comp_nbr_within - comp_nbr_plot
+                          - SPECIES:comp_nbr_within - SPECIES:comp_nbr_plot
+                          + SPECIES * (comp_within + comp_time + comp_site))
+
+
+vars <- c(comp_within = "Within plot (neighbors)",
+          comp_time   = "Within plot (over time)",
+          comp_site   = "Between sites")
+
+slopes <- imap(vars, \(lab, v)
+  emtrends(m_split, ~ SPECIES, var = v) |>
+    as_tibble() |>
+    rename(est = 2) |>
+    mutate(scale = lab)) |>
+  list_rbind() |>
+  mutate(across(c(est, asymp.LCL, asymp.UCL), \(x) x / 10),
+         scale = factor(scale, levels = vars),
+         SPECIES = fct_recode(SPECIES, Birch = "BETNEO", `Black spruce` = "PICMAR", Aspen = "POPTRE"),
+         SPECIES = fct_relevel(SPECIES, "Black spruce", "Birch", "Aspen"))
+
+ggplot(slopes, aes(est, fct_rev(SPECIES), color = scale)) +
+  geom_vline(xintercept = 0, color = "grey60") +
+  geom_pointrange(aes(xmin = asymp.LCL, xmax = asymp.UCL),
+                  position = position_dodge(width = 0.6), size = 0.5) +
+  scale_color_manual(values = c("black", "#7a9cc6", "grey60")) +
+  labs(x = "Change in growth per +10 pts spruce (95% CI)", y = NULL, color = NULL) +
+  theme_bw(base_size = 14) +
+  theme(legend.position = "top")
+
+# spatial structure:
+
+```
+
+
+# Xanthe ask
+```{r}
+# names.xw <- c("TKN0115", "TKN0104", "TKN0109", "TKN0113","TKN0116", "TKN0146", "TKN0147", "TKN0150")
+# 
+# names.xw2 <- names %>%
+#   filter(prelimID %in% names.xw)
+# glimpse(comp.xw)
+# 
+# comp.xw <- comp %>%
+#   filter(age2>100) %>%
+#   select(c(PLOT, year0, Year, interval,age2, net_ann, recruit_ann, mort_ann, growth_ann)) %>%
+#   filter(PLOT %!in% c("FP5A", "FP5D", "TRM1"))
+# 
+# comp.xw |>
+#   summarise(net_plot = weighted.mean(net_ann, interval), .by = PLOT) |>
+#   summarise(mean = mean(net_plot),
+#             se   = sd(net_plot) / sqrt(n()),
+#             n    = n())
+# comp.xw |>
+#   summarise(net_plot =mean(net_ann))
+# 
+# comp.xw |>
+#   summarise(net_plot =mean(net_ann), .by = PLOT) |>
+#   summarise(mean = mean(net_plot),
+#             se   = sd(net_plot) / sqrt(n()),
+#             n    = n())
+# mean(t2$net_plot)
+# # Does rate depend on interval length or period?
+# comp.xw |>
+#   ggplot(aes(interval, net_ann * 100, color = factor(year0))) +
+#   geom_hline(yintercept = 0, color = "grey60") +
+#   geom_jitter(width = 0.2, alpha = 0.7) +
+#   labs(y = "Net (g m⁻² yr⁻¹)") +
+#   theme_bw()
+# 
+# # Is variance actually smaller for long intervals? (the assumption behind weighting)
+# comp |>
+#   summarise(sd = sd(net_ann * 100), n = n(), .by = interval)
+# 
+# write.csv(comp.xw,"/Users/olhajek/Desktop/RSN/RSN_proj/Data/harmonized/old_BS_C.csv", row.names = F)
+```
+
+
+
+# Need to update TRM1 - remove the sites, BDI5, BDI6
+# for some of the sites, i think if it wasn't found then there is a 0 which affects some of teh mortality
+
+# What's going on with BFY6 - why no 2024 data? - seems that it is missing :( - need to make sure not expected for the 2024
+
+# check - FP5D, GRI3, GSM2, UP4A, UP4C
+```{r}
+comp.check <- comp %>%
+  mutate(sum = growth + recruit - mort, diff = sum - net) %>%
+  filter(diff > 0.01 | diff < -0.01)
+```
+
+
