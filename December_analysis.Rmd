@@ -383,6 +383,130 @@ ggplot(site.yr, aes(age2, sd_dbh, fill = rel_dens_decid, shape = Network, group 
 
 ```
 
+# RSN PCA
+```{r}
+glimpse(site.yr2)
+
+tree.summary.sp <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH)) %>%
+  mutate(SPECIES = ifelse(SPECIES == "PICEA", "PICMAR", SPECIES)) %>%
+  left_join(ages) %>%
+    filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D", "TRM1")) %>%
+  filter(DA!=0) %>%
+  mutate(area.sampled = Plot.Area.M2 * sampled_plots_period, 
+         BA = 0.00007854 * (DBH)^2) %>%
+  group_by(SPECIES,Year, PLOT, area.sampled) %>%
+  summarize(n = n(), mean_dbh = mean(DBH, na.rm = T), sd_dbh = sd(DBH, na.rm=T), se_dbh = sd(DBH, na.rm = T)/sqrt(n()), 
+            ba = sum(BA, na.rm = T), mean_above_bio = sum(above_dbh_biomass, na.rm = TRUE)) %>%  
+  ungroup() %>%
+  mutate(across(where(is.numeric), \(x) replace_na(x, 0))) %>%
+  mutate(dens = n/area.sampled, ba_m2 = ba/area.sampled, agb_m2 = mean_above_bio/area.sampled) %>%
+  pivot_wider(id_cols = c(Year, PLOT, area.sampled),
+              names_from = SPECIES,
+              values_from = c(dens, mean_dbh, se_dbh, sd_dbh, ba_m2, agb_m2),
+              names_glue = "{SPECIES}_{.value}") %>%
+  mutate(across(ends_with(c("_dens", "_ba_m2", "mean_dbh", "se_dbh","sd_dbh", "agb_m2")), ~replace_na(.x, 0))) %>%
+  left_join(site.yr2)
+
+# density
+glimpse(tree.summary.sp)
+pca.data <- tree.summary.sp%>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D", "TRM1")) %>%
+  mutate(PLOT_yr = paste(PLOT, Year, sep ="_")) %>%
+  select(c(PLOT_yr, BETNEO_dens:POPTRE_dens)) %>%
+  column_to_rownames("PLOT_yr")
+pca_dens <- pca.data |>
+  vegan::decostand("hellinger") |>
+  prcomp(center = TRUE, scale. = FALSE)
+
+var_exp <- tidy(pca_dens, matrix = "eigenvalues")
+print(var_exp)
+
+# Loadings
+loadings <- tidy(pca_dens, matrix = "rotation") |>
+  pivot_wider(names_from = PC, values_from = value, names_prefix = "PC")
+print(loadings)
+
+# Scores joined back to plot metadata
+scores <- augment(pca_dens, data = tree.summary.sp) |>
+  rename_with(\(x) str_remove(x, "\\.fitted"), starts_with(".fitted"))
+
+# ---- Plots ------------------------------------------------------------------
+scree <- var_exp |>
+  ggplot(aes(PC, percent)) +
+  geom_col(fill = "grey60") +
+  geom_line() + geom_point() +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Principal component", y = "Variance explained") +
+  theme_minimal()
+scree
+
+arrow_scale <- 3
+pc_lab <- \(i) sprintf("PC%d (%.1f%%)", i, 100 * var_exp$percent[i])
+
+scores <- scores %>%
+  mutate(age_class = if_else(age2 >= 100, "old",
+                              paste0(floor(age2 / 10) * 10, "s")),
+         age_class = fct_reorder(age_class, pmin(age2, 100)))
+
+biplot <- ggplot(scores, aes(PC1, PC2)) +
+  geom_hline(yintercept = 0, colour = "grey85") +
+  geom_vline(xintercept = 0, colour = "grey85") +
+  geom_point(aes(colour = age_class), size = 2, alpha = 0.8) +
+  geom_segment(data = loadings,
+               aes(x = 0, y = 0, xend = PC1 * arrow_scale, yend = PC2 * arrow_scale),
+               arrow = arrow(length = unit(0.2, "cm")), inherit.aes = FALSE) +
+  geom_text(data = loadings,
+            aes(PC1 * arrow_scale * 1.12, PC2 * arrow_scale * 1.12, label = column),
+            size = 3.2, inherit.aes = FALSE) +
+  coord_equal() +
+  labs(x = pc_lab(1), y = pc_lab(2), colour = "Decid Index MSQ") +
+  theme_minimal()
+biplot
+
+
+scores <- augment(pca_dens, data = tree.summary.sp) |>
+  rename_with(\(x) str_remove(x, "\\.fitted"), starts_with(".fitted")) |>
+  arrange(PLOT, Year) %>%
+   mutate(age_class2 = if_else(age2 >= 100, "old",
+                              paste0(floor(age2 / 10) * 10, "s")),
+         age_class2 = fct_reorder(age_class2, pmin(age2, 100)))
+
+arrow_scale <- 0.6   # adjust to taste
+ggplot(scores, aes(PC1, PC2)) +
+  geom_hline(yintercept = 0, colour = "grey85") +
+  geom_vline(xintercept = 0, colour = "grey85") +
+  geom_path(aes(group = PLOT, color = age_class), alpha = 0.6,
+            arrow = arrow(length = unit(0.15, "cm"), type = "closed")) +
+  # geom_point(aes(colour = age_class), size = 2) +
+  # geom_segment(data = loadings,
+  #              aes(x = 0, y = 0, xend = PC1 * arrow_scale, yend = PC2 * arrow_scale),
+  #              colour = "firebrick", linewidth = 0.8,
+  #              arrow = arrow(length = unit(0.2, "cm")), inherit.aes = FALSE) +
+  # geom_text(data = loadings,
+  #           aes(PC1 * arrow_scale * 1.12, PC2 * arrow_scale * 1.12, label = column),
+  #           colour = "firebrick", size = 3.2, inherit.aes = FALSE) +
+  coord_equal() +
+  theme_minimal() +
+  facet_wrap(~age_class)
+
+
+# just some basic visual plots
+glimpse(tree.summary.sp)
+
+ggplot(tree.summary.sp, aes(PICMAR_dens, POPTRE_dens, color = BETNEO_dens))+
+  geom_point()+
+  theme_bw()+
+  facet_wrap(~age_class)
+
+ggplot(tree.summary.sp, aes(PICMAR_dens, BETNEO_dens, color = BETNEO_dens))+
+  geom_point()+
+  theme_bw()+
+  facet_wrap(~age_class)
+
+```
+
+
 # Create RSN demographics dataframe
 
 ```{r}
