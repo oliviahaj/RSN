@@ -159,6 +159,17 @@ site.yr <- tree.sum %>%
 
 ```
 
+# Abby sites
+```{r}
+abby <- c("DCY15", "DCY16", "BDI3", "GRI7", "MDI4", "WDI5", "WDI6", "DCY17", "GRI6", "GRI2", "GRI3", "UP1C", "BFY1")
+
+site.yr.ah <- site.yr %>%
+  filter(PLOT %in% abby)
+unique(site.yr.ah$PLOT)
+site.yr <- site.yr.ah
+```
+
+
 # RSN Prelim Viz
 - it doesn't really seem to make a difference depending on the age used (i.e., min, max, mean)
 - excluding CAFI right now
@@ -202,6 +213,7 @@ ggplot(site.yr, aes(age2, Decid_Broad_mean_dbh, color = decid.index.msq, group =
                        labels = c("Conifer", "Mixed", "Deciduous"),
                        name = "Plot") +
   theme_bw()
+
 
 ggplot(site.yr, aes(min_age, Conifer_agb_m2, color = decid.index.msq, group = PLOT, shape = Network))+
   geom_point()+
@@ -280,6 +292,15 @@ ggplot(site.yr2, aes(dens, mean_dbh, color = log(age2)))+
   theme_bw(base_size = 16) +
   xlab("Density (stems/m2)")+
   ylab("Mean DBH (cm)") 
+
+ggplot(site.yr2, aes(dens, mean_dbh, group = PLOT, color = log(age2)))+
+  geom_point(size = 2) +
+  geom_line()+
+  scale_color_gradientn(colours = pal) +
+  theme_bw(base_size = 16) +
+  xlab("Density (stems/m2)")+
+  ylab("Mean DBH (cm)") 
+
 
 ggplot(site.yr, aes(age2, dens, fill= rel_dens_decid, shape = Network, group = PLOT))+
   geom_line(linewidth =0.2, color = "black")+
