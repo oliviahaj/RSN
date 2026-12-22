@@ -164,11 +164,22 @@ tree.ages <- tree.ages %>%
     TRUE ~ 2
   ))
 
+# Remove the WCM2 2026 row
+# Update TRM1 to burn in 2015
+
+tree.ages.2 <- tree.ages %>%
+  filter(PLOT != "WCM2" | Year != 2026) %>%
+  mutate(future_year = ifelse(PLOT == "TRM1", 2015, future_year)) %>%
+  mutate(burn_year = ifelse(PLOT == "TRM1" & Year != 2013, 2015, burn_year),
+         age = ifelse(PLOT == "TRM1" & Year != 2013, 2015, age))
+  
+
+
 ##############################################
 # 2) Export data file
 # I think we want the file with teh data pre-tree, so site_yr_ages with everythign that we have
 
-write.csv(tree.ages, "/Users/olhajek/Desktop/RSN/RSN_proj/Data/harmonized/continuous_tree_ages.csv", row.names = F)
+write.csv(tree.ages.2, "/Users/olhajek/Desktop/RSN/RSN_proj/Data/harmonized/continuous_tree_ages.csv", row.names = F)
 
 
 
