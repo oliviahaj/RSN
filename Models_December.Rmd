@@ -1,0 +1,857 @@
+---
+title: "December_models"
+author: "OLH"
+date: "2026-12-22"
+output:
+  bookdown::html_document2:
+    code_folding: hide
+    toc: true
+    toc_depth: 4
+    toc_float: true
+    collapsed: true
+    theme: spacelab
+    fig_caption: true
+    number_sections: false
+---
+# Setup
+<style>h1 {font-size: 24pt; } h2 {font-size: 20pt; } h3 {font-size: 18pt; } h4 {font-size: 16pt; } h5 {font-size: 14pt; } h6 {font-size: 12pt; } </style> 
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, dpi = 600, progress = FALSE, cache = FALSE, fig.align="center", out.width = "100%")
+
+options(repos = c(CRAN = "http://cran.rstudio.com"))
+if (!require("pacman")) install.packages("pacman")
+pacman::p_load(tidyverse, googledrive, broom, supportR, lubridate,  gt, data.table, readxl, corrplot, car, emmeans,knitr, cowplot)
+
+# Clear environment + collect garbage
+rm(list = ls()); gc()
+
+# create a negate function
+`%!in%` = Negate(`%in%`)
+
+```
+
+# Read in and prep RSN data
+```{r}
+## Inventory data
+trees <- read.csv("/Users/olhajek/Desktop/RSN/RSN_proj/Data/harmonized/RSN_CAFI_merged.csv")
+
+## Tree ages## Tree agesdb_has_table()
+ages <- read.csv("/Users/olhajek/Desktop/RSN/RSN_proj/Data/harmonized/continuous_tree_ages.csv") 
+
+# some data cleaning
+qaqc <- trees %>%
+  filter(QAQC_Action %in% c("Flag_LastObsExtremeDip",
+                            # going to keep this code in right now, but not quite how this code is fully being populated
+                            # "Flag_NewGrowth_Maybe?", 
+                            "Flag_LastObs_SpeciesGrowthSpike"))
+
+qaqctrees <- trees %>%
+  filter(UniqueID %in% qaqc$UniqueID)
+
+trees.2 <- trees %>%
+  filter(UniqueID %!in% qaqc$UniqueID) %>%
+  # this is a single observation that is in the wrong year and doesn't seem quite right
+  # UPdatnig the year to 2025 
+  mutate(Year = ifelse(UniqueID == "WCM2_14_2939", 2025, Year)) %>%
+  # fix CAFI HERE for now
+  mutate(DBH = ifelse(Network == "CAFI", DBH * 2.54, DBH)) %>%
+  filter(Network == "RSN")
+
+```
+
+# Additional Data processing
+## Missing Trees
+# missing trees still labelled as alive - 644 trees still have a "1" for DA, but are missing
+- TRM1 and FP5D both register most of the 644 "missing" - without those two sites, it is only 133 trees. This is likely in the data entry process. For FP5D, many of these trees had died earlier, adn they were recorded as -8888 in 2026. They were already removed from the dataset. TRM1 burned in 2015, and these trees are likely dead, but they just were not recorded as dead...left blank. Need to update
+- some weird trees and patterns (i.e., GRI3_9_259 is missing in first two census but listed and then DBH is 18...)
+- there are a few slightly bigger UP4B trees that go missing
+
+- Getting rid of trees that are greater than 3.7 and go missing; i think for the sapling it's shouldn't be too different. this is 49 trees that are being removed. 
+```{r}
+missing <- trees.2 %>%
+  filter(DA == 1) %>%
+  filter(is.na(DBH)) %>%
+  filter(PLOT %!in% c("FP5D", "TRM1"))
+
+m2 <- missing %>%
+  group_by(PLOT, Year) %>%
+  dplyr::count()
+
+missing2 <- trees.2 %>%
+  filter(UniqueID %in% missing$UniqueID) %>%
+  filter(DBH>3.7) %>%
+  group_by(UniqueID) %>%
+  dplyr::count()
+
+trees.missing <- trees.2 %>%
+  filter(UniqueID %in% missing2$UniqueID) 
+
+trees.3 <- trees.2 %>%
+  filter(UniqueID %!in% missing2$UniqueID)
+
+trees.2 <- trees.3
+```
+
+
+## Sites to maybe exclude
+- TRM1 - burned in 2015; most of the trees are around still in 2018 and then seem to die before the 2025 measurement 
+- BDI5 and BDI6 both burned as well
+- FP5C burned in 2010 - trees return in 2023; I think this is fine to keep; will have to make sure to account for the missing years
+- both FP5A and FP5D only have 2018 and 2023 intervals that overlap; earlier record is from 2008 - don't think I need to remove these; just need to be aware and make sure recruitment/growth/etc are calculated properly
+- GSM2 has a few bigger trees that go missing
+
+```{r}
+excl <- c("TRM1", "BDI5", "BDI6")
+
+trees.4 <- trees.2 %>%
+  filter(PLOT %!in% excl)
+
+```
+
+
+# Allometry Equations
+```{r}
+#FUNCTIONS FOR TREE ALLOMETRY 
+#Above DBH trees used in Alexander et al. 2012, equations from Yarie et al. 2007, function based on species and DBH (cm) measurement; output in g/tree
+allom.dbh <- function(x, y) {
+  treebiomass <- numeric(length(x)) 
+  for (i in seq_along(x)) {
+    if (x[i] == "BETNEO") {
+      a <- 164.18
+      b <- 2.29
+    } else if (x[i] == "PICGLA") {
+      a <- 96.77
+      b <- 2.40
+      # Making PICEA use the PICGLA allometry equations b/c PICEA is only at one site and no PICMAR recorded there, only PICMAR
+    } else if (x[i] == "PICEA") {
+      a <- 96.77
+      b <- 2.40
+    } else if (x[i] == "PICMAR") {
+      a <- 271.46
+      b <- 1.84
+    } else if (x[i] == "POPTRE") {
+      a <- 134.10
+      b <- 2.26
+    } else if (x[i] == "POPBAL") {
+      a <- 133.71
+      b <- 2.29
+    } else if (x[i] == "LARLAR") {
+      a <- 10^2.648
+      b <- 0.715
+    } else {
+      a <- NA
+      b <- NA
+    }
+    treebiomass[i] <- a * ((y[i])^b)
+  }
+  return(treebiomass) 
+}
+
+```
+
+
+# Site-level summary
+
+```{r}
+# decid vs. conifer set up
+decid <- c("POPTRE", "BETNEO", "POPBAL")
+
+# create a dataframe that has the deciduous index, plot and age
+# for sites that only have one interval, need
+# live trees
+tree.summary.species <- trees.4 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH)) %>%
+  left_join(ages) %>%
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid_Broad", "Conifer")) %>%
+  filter(DA!=0) %>%
+  mutate(area.sampled = Plot.Area.M2 * sampled_plots_period, 
+         BA = 0.00007854 * (DBH)^2) %>%
+  group_by(func_gp,Year, PLOT, area.sampled) %>%
+  summarize(n = n(), mean_dbh = mean(DBH, na.rm = T), sd_dbh = sd(DBH, na.rm=T), se_dbh = sd(DBH, na.rm = T)/sqrt(n()), 
+            ba = sum(BA, na.rm = T), mean_above_bio = sum(above_dbh_biomass, na.rm = TRUE)) %>%  
+  ungroup() %>%
+  mutate(across(where(is.numeric), \(x) replace_na(x, 0))) %>%
+  mutate(dens = n/area.sampled, ba_m2 = ba/area.sampled, agb_m2 = mean_above_bio/area.sampled) %>%
+  pivot_wider(id_cols = c(Year, PLOT, area.sampled),
+              names_from = func_gp,
+              values_from = c(dens, mean_dbh, se_dbh, sd_dbh, ba_m2, agb_m2),
+              names_glue = "{func_gp}_{.value}") %>%
+  mutate(across(ends_with(c("_dens", "_ba_m2", "mean_dbh", "se_dbh","sd_dbh", "agb_m2")), ~replace_na(.x, 0))) 
+
+tree.summary <- trees.4 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH)) %>%
+  left_join(ages) %>%
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid_Broad", "Conifer")) %>%
+  filter(DA!=0) %>%
+  mutate(area.sampled = Plot.Area.M2 * sampled_plots_period, 
+         BA = 0.00007854 * (DBH)^2) %>%
+  group_by(Year, PLOT, area.sampled) %>%
+  summarize(n = n(), mean_dbh = mean(DBH, na.rm = T), se_dbh = sd(DBH, na.rm = T)/sqrt(n()),sd_dbh = sd(DBH, na.rm=T), 
+            ba = sum(BA, na.rm = T), mean_above_bio = sum(above_dbh_biomass, na.rm = TRUE)) %>%  
+  ungroup() %>%
+  mutate(across(where(is.numeric), \(x) replace_na(x, 0))) %>%
+  mutate(dens = n/area.sampled, ba_m2 = ba/area.sampled, agb_m2 = mean_above_bio/area.sampled) %>%
+  select(-c(n, ba, mean_above_bio))
+
+tree.sum <- left_join(tree.summary, tree.summary.species) %>%
+  mutate(across(where(is.numeric), \(x) replace_na(x, 0))) %>%
+  #Calculate relative deciduous density, relative deciduous biomass, and deciduous index
+  mutate(rel_dens_decid = Decid_Broad_dens/dens, 
+         rel_biomass_decid = Decid_Broad_agb_m2/agb_m2, 
+         decid.index.msq = (rel_dens_decid + rel_biomass_decid)/2) %>%
+  left_join(ages) %>%
+  mutate(age2 = Year - age) %>%
+  filter(Network == "RSN")
+
+# glimpse(tree.sum)
+site.yr <- tree.sum %>%
+  select(-c(no_subp, sample.rd, sample.yr, sampled_plots, sampled_plots_period, notes_samplingarea)) %>%
+  mutate(min_age = Year - min_ty, min_age = ifelse(is.na(min_age), age2, min_age)) %>%
+  filter(Network == "RSN") %>%
+    mutate(age_class = case_when(
+    age2 < 40 ~ "Young", 
+    age2 > 80 ~ "Mature",
+    TRUE ~ "Intermediate"
+  ))
+
+```
+
+# Visual of DI
+```{r}
+ggplot(site.yr, aes(Decid_Broad_dens, Conifer_dens, color = decid.index.msq, shape = age_class))+
+  geom_point(size = 2)+
+  theme_bw(base_size = 16)
+
+ggplot(site.yr, aes(Decid_Broad_agb_m2, Conifer_agb_m2, color = decid.index.msq, shape = age_class))+
+  geom_point(size = 2)+
+  theme_bw(base_size = 16)
+
+```
+
+
+# Create RSN demographics dataframe - PLOT level
+
+```{r}
+# create teh dataframe
+trees.5 <- trees.4 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH)) %>%
+  left_join(ages) %>%
+  filter(DA!=0) %>%
+  mutate(area.sampled = Plot.Area.M2 * sampled_plots_period, 
+         BA = 0.00007854 * (DBH)^2)%>%
+  select(Network, PLOT, Year, UniqueID, area.sampled,above_dbh_biomass, BA, DBH, SPECIES)
+
+# need to make sur emissing inventories are accounted for
+#### Need to update so that all of the intervals have a pre....
+# some young sites that don't have a first interval with 0 trees....
+tree.ct <- trees.5 %>%
+  select(PLOT, Year, Network)%>%
+  filter(Network == "RSN") %>%
+  unique()%>%
+  left_join(ages) %>%
+  group_by(PLOT) %>%
+  summarize(n = n(), min_sp = min(sample.pd)) %>%
+  filter(n<3) %>%
+  filter(PLOT %!in% c("FP5A", "FP5D")) %>%
+  filter(!str_detect(PLOT, "M"))
+
+tree.miss <- site.yr%>%
+  filter(PLOT %in% tree.ct$PLOT) %>%
+  mutate(plot.sr2 = paste(PLOT, sample.pd, sep = "_"))
+
+plots <- tree.miss %>%
+  select(PLOT)
+sample.rd <- tree.miss %>%
+  select(sample.pd) %>%
+  unique()
+
+plot.sr <- cross_join(plots, sample.rd) %>%
+  mutate(plot.sr2 = paste(PLOT, sample.pd, sep = "_")) %>%
+  filter(plot.sr2 %!in% tree.miss$plot.sr2) %>%
+  mutate(Year = case_when(
+    sample.pd == 1 ~ 2014, 
+    sample.pd == 3 ~ 2024, 
+    TRUE ~ 2018
+  )) %>%
+  select(-c(plot.sr2, sample.pd)) %>%
+  unique()
+
+# create a dataframe with the intervals
+intervals <- trees.5 |>
+  select(PLOT, Year)  %>%
+  unique()%>%
+  rbind(plot.sr) %>%
+  arrange(PLOT, Year) |>
+  mutate(year0 = lag(Year), .by = c(PLOT)) |>
+  drop_na(year0) 
+
+# create a paired dataframe
+t1 <- intervals %>%
+  inner_join(trees.5 |> rename(year0 = Year, abg1 = above_dbh_biomass, ba1 = BA, dbh1 = DBH), by = c("PLOT","year0"))
+
+t2 <- intervals |> inner_join(trees.5 |> rename(abg2 = above_dbh_biomass, ba2 = BA, dbh2 = DBH),               by = c("PLOT","Year"))
+
+t1 <- t1 |> mutate(in1 = TRUE)
+t2 <- t2 |> mutate(in2 = TRUE)
+
+comp <- full_join(t1, t2, by = c("PLOT","year0", "Year", "UniqueID", "area.sampled")) |>
+  # filter rows that have no AGB/no DBH - likely a missing that dies 
+  filter(!(is.na(abg1) & is.na(abg2))) %>%
+  summarise(
+    growth  = sum(abg2 - abg1, na.rm = TRUE),          # survivors only (NA otherwise)
+    recruit = sum(abg2[is.na(abg1)]),                  # ingrowth (incl. its growth)
+    mort    = sum(abg1[is.na(abg2)]),                  # biomass at t1 of trees that died
+    net     = sum(abg2, na.rm = TRUE) - sum(abg1, na.rm = TRUE),
+    dbh_death =mean(dbh1[is.na(dbh2)]),
+    mean_dbh = mean(dbh2, na.rm = T),
+    n_dead     = sum(in1 & is.na(in2), na.rm = TRUE),
+    n_recruit  = sum(is.na(in1) & in2, na.rm = TRUE),
+    n_surv = sum(in1 & in2, na.rm = TRUE),
+    .by = c(PLOT, year0, Year, area.sampled)
+  ) |>
+  right_join(intervals, by = c("PLOT", "year0", "Year")) |>
+  # unit in mg/ha
+   mutate(across(c(growth, recruit, mort, net),
+                \(x) replace_na(x, 0) / area.sampled/100))%>%
+  # unit is stem/ha
+     mutate(across(c(n_surv, n_recruit, n_dead),
+                \(x) replace_na(x, 0) / area.sampled * 10000)) %>%
+  mutate(dbh_death = replace_na(dbh_death, 0)) %>%
+  mutate(
+    interval  = Year - year0,
+    across(c(growth, recruit, mort, net), \(x) x / interval, .names = "{.col}_ann"),
+    across(c(n_recruit, n_dead), \(x) x / interval, .names = "{.col}_ann")) %>%
+  left_join(ages) %>%
+  mutate(age2 = Year - age)
+  
+
+comp.fg <- full_join(t1, t2, by = c("PLOT","year0", "Year", "UniqueID", "area.sampled", "SPECIES")) |>
+    # filter rows that have no AGB/no DBH - likely a missing that dies 
+  filter(!(is.na(abg1) & is.na(abg2))) %>%
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid", "Spruce")) %>%
+  summarise(
+    growth.fg  = sum(abg2 - abg1, na.rm = TRUE),          # survivors only (NA otherwise)
+    recruit.fg = sum(abg2[is.na(abg1)]),                  # ingrowth (incl. its growth)
+    mort.fg    = sum(abg1[is.na(abg2)]),                  # biomass at t1 of trees that died
+    net.fg     = sum(abg2, na.rm = TRUE) - sum(abg1, na.rm = TRUE),
+    n_dead.fg     = sum(in1 & is.na(in2), na.rm = TRUE),
+    n_recruit.fg  = sum(is.na(in1) & in2, na.rm = TRUE),
+    n_surv.fg = sum(in1 & in2, na.rm = TRUE),
+    dbh_death.fg =mean(dbh1[is.na(dbh2)]),
+    mean_dbh.fg = mean(dbh2, na.rm = T),
+    .by = c(PLOT, year0, Year, area.sampled, func_gp)
+  ) |>
+  right_join(intervals, by = c("PLOT", "year0", "Year")) |>
+   mutate(across(c(growth.fg, recruit.fg, mort.fg, net.fg),
+                \(x) replace_na(x, 0) / area.sampled/100))%>%
+     mutate(across(c(n_surv.fg, n_recruit.fg, n_dead.fg),
+                \(x) replace_na(x, 0) / area.sampled * 10000)) %>%
+  mutate(dbh_death.fg = replace_na(dbh_death.fg, 0)) %>%
+  mutate(
+    interval  = Year - year0,
+    across(c(growth.fg, recruit.fg, mort.fg, net.fg), \(x) x / interval, .names = "{.col}_ann"),
+    across(c(n_recruit.fg, n_dead.fg), \(x) x / interval, .names = "{.col}_ann")) %>%
+  left_join(ages) %>%
+  mutate(age2 = Year - age)
+
+comp.fg.wide <- comp.fg |>
+  select(-c(growth.fg, recruit.fg, mort.fg, net.fg, n_recruit.fg, n_dead.fg)) %>%
+  filter(!is.na(func_gp)) |>                                   # drop empty-subplot rows from right_join
+  pivot_wider(id_cols     = c(PLOT, year0, Year, age2),
+              names_from  = func_gp,
+              values_from = c(growth.fg_ann, recruit.fg_ann, mort.fg_ann, net.fg_ann, dbh_death.fg, mean_dbh.fg, n_surv.fg, n_recruit.fg_ann, n_dead.fg_ann),
+              names_glue  = "{func_gp}_{.value}",
+              values_fill = 0) |>
+  right_join(intervals, by = c("PLOT", "year0", "Year")) 
+
+
+# Create a wide and long dataframe...both might be useful in a model
+glimpse(comp)
+plot.wide <- left_join(comp, comp.fg.wide) 
+
+glimpse(comp.fg)
+plot.long <- left_join(comp, comp.fg)
+
+```
+
+# Plot level models
+
+# Growth
+```{r}
+library(mgcv)
+
+glimpse(site.yr)
+site.yr.join <- site.yr %>%
+  select(Year, PLOT, dens, ba_m2, agb_m2, decid.index.msq)
+
+plot.long2 <- plot.long%>%
+  mutate(age2 = (Year - (interval/2) - age), age2 = ifelse(plot.long$age2 > 250, 225, age2))  %>%
+  left_join(site.yr.join) %>%
+  mutate(growth.fg = ifelse(is.na(growth.fg), 0, growth.fg)) %>%
+    mutate(func_gp = as.factor(func_gp), PLOT = as.factor(PLOT)) %>%
+  filter(growth.fg >=0) %>%
+  filter(!is.na(age2))
+
+dat_tw <- plot.long2 |>
+  mutate(growth.fg = pmax(growth.fg, 0), log_age = log(age2))
+
+m_tw <- gam(
+  growth.fg ~ func_gp +
+    s(log_age, by = func_gp, k = 6) +
+    s(decid.index.msq, by = func_gp, k = 4) +
+    ti(log_age, decid.index.msq, by = func_gp, k = c(4, 3)) +
+    s(PLOT, bs = "re"),
+  family = tw(), method = "REML", data = dat_tw
+)
+
+m_gamm <- update(m_tw, method = "ML")
+
+m_lin <- gam(
+  growth.fg ~ func_gp * log_age * decid.index.msq + s(PLOT, bs = "re"),
+  family = tw(), method = "ML", data = dat_tw
+)
+
+m_quad <- gam(
+  growth.fg ~ func_gp * (poly(log_age, 2) + poly(decid.index.msq, 2) +
+                           log_age:decid.index.msq) +
+    s(PLOT, bs = "re"),
+  family = tw(), method = "ML", data = dat_tw
+)
+
+AIC(m_lin, m_quad, m_gamm)
+
+m_int <- update(m, method = "ML")
+m_add <- update(m_int, . ~ . - ti(log(age2), decid.index.msq, by = func_gp, k = c(4, 3)))
+AIC(m_int, m_add)
+concurvity(m, full = FALSE)
+
+m_final <- update(m_add, method = "REML")
+gam.check(m_final)
+
+limits <- tibble(decid.index.msq = c(0, 0.6, 1), max_age = c(200, 60, 50))
+
+grid <- expand_grid(func_gp = levels(dat_tw$func_gp), limits, age2 = 20:200) |>
+  filter(age2 <= max_age) |>
+  mutate(log_age = log(age2),
+         func_gp = factor(func_gp, levels(dat_tw$func_gp)),
+         PLOT = factor(levels(dat_tw$PLOT)[1], levels(dat_tw$PLOT)))
+
+set.seed(1)
+X    <- predict(m_final, grid, type = "lpmatrix", exclude = "s(PLOT)")
+beta <- rmvn(1000, coef(m_final), vcov(m_final, unconditional = TRUE))
+mu   <- exp(X %*% t(beta))          # typical plot
+colnames(mu) <- paste0("sim", 1:1000)
+
+sims <- bind_cols(grid, as_tibble(mu)) |>
+  pivot_longer(starts_with("sim"), names_to = "sim", values_to = "inc") |>
+  select(func_gp, decid.index.msq, age2, sim, inc)
+
+total <- sims |>
+  summarise(inc = sum(inc), .by = c(decid.index.msq, age2, sim)) |>
+  mutate(func_gp = "Total")
+
+accum <- bind_rows(sims, total) |>
+  arrange(age2) |>
+  mutate(cum = cumsum((inc + lag(inc, default = first(inc))) / 2 *
+                        (age2 - lag(age2, default = first(age2)))),
+         .by = c(func_gp, decid.index.msq, sim)) |>
+  summarise(est = median(cum), lo = quantile(cum, .025), hi = quantile(cum, .975),
+            .by = c(func_gp, decid.index.msq, age2))
+
+ggplot(accum, aes(age2, est, color = factor(decid.index.msq),
+                  fill = factor(decid.index.msq))) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .2, color = NA) +
+  geom_line() +
+  facet_wrap(~func_gp, scales = "free_y") +
+  labs(x = "Stand age (years)", y = "Cumulative growth since age 20",
+       color = "Deciduous index", fill = "Deciduous index") +
+  xlim(15,60)
+
+accum |> filter(age2 == 50)         # the fair three-way comparison
+
+re   <- Filter(\(s) s$label == "s(PLOT)", m_final$smooth)[[1]]
+sd_p <- unname(sqrt(m_final$sig2 * re$S.scale / m_final$sp["s(PLOT)"]))
+
+dat_tw |>
+  mutate(typical = as.numeric(predict(m_final, dat_tw, type = "response",
+                                      exclude = "s(PLOT)")),
+         average = typical * exp(sd_p^2 / 2)) |>
+  summarise(across(c(growth.fg, typical, average), sum),
+            .by = c(PLOT, Year, age2, decid.index.msq)) |>
+  mutate(index_class = cut(decid.index.msq, c(-Inf, .05, .4, .8, Inf)),
+         age_class = cut(age2, c(0, 30, 50, 70, 120, 225))) |>
+  summarise(n = n(), across(c(growth.fg, typical, average), mean),
+            .by = c(index_class, age_class)) |>
+  arrange(index_class, age_class)
+
+formula(m_tw)   # should show log_age, with no log(age2)
+k.check(m_tw)   # just the table, no plots
+
+re   <- Filter(\(s) s$label == "s(PLOT)", m_tw$smooth)[[1]]
+sd_p <- unname(sqrt(m_tw$sig2 * re$S.scale / m_tw$sp["s(PLOT)"]))
+
+c(sd_p = sd_p, correction = exp(sd_p^2 / 2))
+
+gam.check(m)
+
+plot.long2 |> mutate(fit = fitted(m)) |> slice_max(fit, n = 5) |>
+  select(PLOT, Year, func_gp, age2, decid.index.msq, growth.fg, fit)
+
+limits <- tibble(decid.index.msq = c(0, 0.6, 1), max_age = c(200, 60, 50))
+
+m_marg <- gam(
+  growth.fg ~ func_gp +
+    s(log_age, by = func_gp, k = 6) +
+    s(decid.index.msq, by = func_gp, k = 4),
+  family = tw(), method = "REML", data = dat_tw
+)
+
+dat_tw |>
+  mutate(typical = as.numeric(predict(m_final, dat_tw, type = "response", exclude = "s(PLOT)")),
+         marginal = as.numeric(predict(m_marg, dat_tw, type = "response"))) |>
+  summarise(across(c(growth.fg, typical, marginal), sum),
+            .by = c(PLOT, Year, age2, decid.index.msq)) |>
+  mutate(index_class = cut(decid.index.msq, c(-Inf, .05, .4, .8, Inf)),
+         age_class = cut(age2, c(0, 30, 50, 70, 120, 225))) |>
+  summarise(n = n(), across(c(growth.fg, typical, marginal), mean),
+            .by = c(index_class, age_class)) |>
+  arrange(index_class, age_class)
+
+library(tidyverse); library(mgcv)
+
+limits <- tibble(decid.index.msq = c(0, 0.6, 1), max_age = c(200, 70, 70))
+
+grid <- expand_grid(func_gp = levels(dat_tw$func_gp), limits, age2 = 20:200) |>
+  filter(age2 <= max_age) |>
+  mutate(log_age = log(age2), func_gp = factor(func_gp, levels(dat_tw$func_gp)))
+
+accumulate_growth <- function(model) {
+  g <- grid |>
+    mutate(inc = as.numeric(predict(model, grid, type = "response"))) |>
+    select(func_gp, decid.index.msq, age2, inc)
+  g |>
+    summarise(inc = sum(inc), .by = c(decid.index.msq, age2)) |>
+    mutate(func_gp = "Total") |>
+    bind_rows(g) |>
+    arrange(age2) |>
+    mutate(cum = cumsum((inc + lag(inc, default = first(inc))) / 2 *
+                          (age2 - lag(age2, default = first(age2)))),
+           .by = c(func_gp, decid.index.msq))
+}
+
+by_plot <- split(dat_tw, dat_tw$PLOT, drop = TRUE)
+
+set.seed(1)
+boot <- map(1:1000, \(i) tryCatch({
+  d <- bind_rows(sample(by_plot, replace = TRUE))
+  accumulate_growth(update(m_marg, data = d)) |> mutate(rep = i)
+}, error = \(e) NULL)) |>
+  list_rbind()
+
+n_distinct(boot$rep)   # should be close to 1000
+
+accum <- accumulate_growth(m_marg) |>
+  left_join(boot |> summarise(lo = quantile(cum, .025), hi = quantile(cum, .975),
+                              .by = c(func_gp, decid.index.msq, age2)),
+            by = join_by(func_gp, decid.index.msq, age2))
+
+ggplot(accum, aes(age2, cum, color = factor(decid.index.msq),
+                  fill = factor(decid.index.msq))) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .2, color = NA) +
+  geom_line() +
+  xlim(15, 70)+
+  facet_wrap(~func_gp) +
+  labs(x = "Stand age (years)", y = "Mean cumulative growth since age 20",
+       color = "Deciduous index", fill = "Deciduous index")
+
+accum |> filter(age2 == 50)
+
+growth <- accumulate_growth(m_marg) |>
+  left_join(boot |> summarise(lo = quantile(inc, .025), hi = quantile(inc, .975),
+                              .by = c(func_gp, decid.index.msq, age2)),
+            by = join_by(func_gp, decid.index.msq, age2))
+
+ggplot(growth, aes(age2, inc, color = factor(decid.index.msq),
+                   fill = factor(decid.index.msq))) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .2, color = NA) +
+  geom_line() +
+  facet_wrap(~func_gp, scales = "free_y") +
+  labs(x = "Stand age (years)", y = "Mean annual growth",
+       color = "Deciduous index", fill = "Deciduous index")
+
+# difference at age 50, 100% minus 0% deciduous
+boot |> filter(age2 == 50, func_gp == "Total") |>
+  select(rep, decid.index.msq, cum) |>
+  pivot_wider(names_from = decid.index.msq, values_from = cum, names_prefix = "d") |>
+  summarise(lo = quantile(d1 - d0, .025), mid = median(d1 - d0),
+            hi = quantile(d1 - d0, .975))
+
+expand_grid(func_gp = levels(dat_tw$func_gp),
+            decid.index.msq = seq(0, 1, .02), age2 = 45) |>
+  mutate(log_age = log(age2), func_gp = factor(func_gp, levels(dat_tw$func_gp))) |>
+  mutate(growth = as.numeric(predict(m_marg, pick(everything()), type = "response"))) |>
+  ggplot(aes(decid.index.msq, growth, color = func_gp)) + geom_line()
+
+m_marg_int <- update(m_marg, . ~ . +
+  ti(log_age, decid.index.msq, by = func_gp, k = c(4, 3)))
+
+dat_tw |>
+  mutate(additive = as.numeric(predict(m_marg, dat_tw, type = "response")),
+         interaction = as.numeric(predict(m_marg_int, dat_tw, type = "response"))) |>
+  summarise(across(c(growth.fg, additive, interaction), sum),
+            .by = c(PLOT, Year, age2, decid.index.msq)) |>
+  filter(decid.index.msq > .95) |>
+  mutate(age_class = cut(age2, c(0, 15, 25, 35, 45, 60))) |>
+  summarise(n = n(), across(c(growth.fg, additive, interaction), mean), .by = age_class) |>
+  arrange(age_class)
+
+dat_tw |>
+  mutate(additive = as.numeric(predict(m_marg, dat_tw, type = "response")),
+         interaction = as.numeric(predict(m_marg_int, dat_tw, type = "response"))) |>
+  summarise(across(c(growth.fg, additive, interaction), sum),
+            .by = c(PLOT, Year, age2, decid.index.msq)) |>
+  mutate(index_class = cut(decid.index.msq, c(-Inf, .05, .4, .8, Inf)),
+         age_class = cut(age2, c(0, 30, 50, 70, 120, 225))) |>
+  summarise(n = n(), across(c(growth.fg, additive, interaction), mean),
+            .by = c(index_class, age_class)) |>
+  arrange(index_class, age_class)
+
+set.seed(1)
+boot <- map(1:1000, \(i) tryCatch({
+  d <- bind_rows(sample(by_plot, replace = TRUE))
+  accumulate_growth(update(m_marg_int, data = d)) |> mutate(rep = i)
+}, error = \(e) NULL)) |>
+  list_rbind()
+```
+
+# Claude - GAM - Growth
+```{r}
+# Biomass growth by functional group, stand age, and deciduous index
+# Requires: plot.long, site.yr.join
+
+library(tidyverse)
+library(mgcv)
+
+n_boot    <- 1000
+start_age <- 20
+limits    <- tibble(decid.index.msq = c(0, 0.6, 1), max_age = c(200, 60, 50))
+
+# 1. Data ---------------------------------------------------------------------
+# growth.fg must be growth PER YEAR; NA must mean the group was absent
+
+dat <- plot.long |>
+  mutate(age2 = Year - interval / 2 - age) |>
+  left_join(site.yr.join, by = join_by(PLOT, Year)) |>
+  filter(age2 <= 225) |>                               # drops the two oldest stands
+  mutate(
+    growth.fg = pmax(replace_na(growth.fg, 0), 0),     # 4 tiny negatives set to 0
+    log_age   = log(age2),
+    across(c(PLOT, func_gp), as.factor)                # after the join
+  ) |>
+  droplevels()
+
+# 2. Model form: GAMMs/GLMMs with a plot random intercept (ML) ------------------
+
+fit_ml <- \(f) gam(f, family = tw(), method = "ML", data = dat)
+
+m_linear <- fit_ml(growth.fg ~ func_gp * log_age * decid.index.msq + s(PLOT, bs = "re"))
+
+m_quadratic <- fit_ml(
+  growth.fg ~ func_gp * (poly(log_age, 2) + poly(decid.index.msq, 2) +
+                           log_age:decid.index.msq) + s(PLOT, bs = "re"))
+
+m_power <- fit_ml(
+  growth.fg ~ func_gp * (log_age + age2) +
+    s(decid.index.msq, by = func_gp, k = 4) + s(PLOT, bs = "re"))
+
+m_additive <- fit_ml(
+  growth.fg ~ func_gp + s(log_age, by = func_gp, k = 6) +
+    s(decid.index.msq, by = func_gp, k = 4) + s(PLOT, bs = "re"))
+
+m_interaction <- fit_ml(
+  growth.fg ~ func_gp + s(log_age, by = func_gp, k = 6) +
+    s(decid.index.msq, by = func_gp, k = 4) +
+    ti(log_age, decid.index.msq, by = func_gp, k = c(4, 3)) + s(PLOT, bs = "re"))
+
+AIC(m_linear, m_quadratic, m_power, m_additive, m_interaction) |>
+  rownames_to_column("model") |>
+  mutate(dAIC = AIC - min(AIC)) |>
+  arrange(dAIC)
+
+# 3. Final model: population average, used for all curves -----------------------
+# No plot effect, so do not use its SEs or p-values; intervals come from step 5
+
+m_final <- gam(
+  growth.fg ~ func_gp + s(log_age, by = func_gp, k = 6) +
+    s(decid.index.msq, by = func_gp, k = 4) +
+    ti(log_age, decid.index.msq, by = func_gp, k = c(4, 3)),
+  family = tw(), method = "REML", data = dat)
+
+gam.check(m_final)
+
+# 4. Observed vs. predicted stand growth ----------------------------------------
+
+dat |>
+  mutate(pred = as.numeric(predict(m_final, dat, type = "response"))) |>
+  summarise(obs = sum(growth.fg), pred = sum(pred),
+            .by = c(PLOT, Year, age2, decid.index.msq)) |>
+  mutate(index_class = cut(decid.index.msq, c(-Inf, .05, .4, .8, Inf)),
+         age_class   = cut(age2, c(0, 30, 50, 70, 120, 225))) |>
+  summarise(n = n(), across(c(obs, pred), mean), .by = c(index_class, age_class)) |>
+  arrange(index_class, age_class)
+
+# 5. Annual and cumulative growth, with a plot-level bootstrap ------------------
+
+grid <- expand_grid(func_gp = levels(dat$func_gp), limits,
+                    age2 = start_age:max(limits$max_age)) |>
+  filter(age2 <= max_age) |>
+  mutate(log_age = log(age2), func_gp = factor(func_gp, levels(dat$func_gp)))
+
+growth_curves <- function(model) {
+  g <- grid |>
+    mutate(annual = as.numeric(predict(model, grid, type = "response"))) |>
+    select(func_gp, decid.index.msq, age2, annual)
+  g |>
+    summarise(annual = sum(annual), .by = c(decid.index.msq, age2)) |>
+    mutate(func_gp = "Total") |>
+    bind_rows(g) |>
+    arrange(age2) |>
+    mutate(cumulative = cumsum((annual + lag(annual, default = first(annual))) / 2 *
+                                 (age2 - lag(age2, default = first(age2)))),
+           .by = c(func_gp, decid.index.msq))
+}
+
+by_plot <- split(dat, dat$PLOT)
+
+set.seed(1)
+boot <- map(seq_len(n_boot), \(i) tryCatch({
+  d <- bind_rows(sample(by_plot, replace = TRUE))
+  growth_curves(update(m_final, data = d)) |> mutate(rep = i)
+}, error = \(e) NULL)) |>
+  list_rbind()
+
+n_distinct(boot$rep)                                   # should be close to n_boot
+
+curves <- growth_curves(m_final) |>
+  pivot_longer(c(annual, cumulative), names_to = "measure", values_to = "est") |>
+  left_join(
+    boot |>
+      pivot_longer(c(annual, cumulative), names_to = "measure") |>
+      summarise(lo = quantile(value, .025), hi = quantile(value, .975),
+                .by = c(func_gp, decid.index.msq, age2, measure)),
+    by = join_by(func_gp, decid.index.msq, age2, measure))
+
+# 6. Figures --------------------------------------------------------------------
+
+plot_curves <- function(which, ylab) {
+  curves |>
+    filter(measure == which) |>
+    mutate(index = factor(decid.index.msq, labels = c("0%", "60%", "100%"))) |>
+    ggplot(aes(age2, est, color = index, fill = index)) +
+    geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .2, color = NA) +
+    geom_line() +
+    facet_wrap(~func_gp, scales = "free_y") +
+    labs(x = "Stand age (years)", y = ylab,
+         color = "Deciduous index", fill = "Deciduous index") +
+    theme_bw()
+}
+
+plot_curves("annual", "Mean annual growth")            # add units
+plot_curves("cumulative", paste("Mean cumulative growth since age", start_age))
+
+# 7. Results --------------------------------------------------------------------
+
+# Cumulative growth at age 50
+curves |> filter(measure == "cumulative", age2 == 50)
+
+# Differences and ratios vs. 0% deciduous at age 50, total growth
+boot |>
+  filter(age2 == 50, func_gp == "Total") |>
+  mutate(diff  = cumulative - cumulative[decid.index.msq == 0],
+         ratio = cumulative / cumulative[decid.index.msq == 0], .by = rep) |>
+  filter(decid.index.msq > 0) |>
+  pivot_longer(c(diff, ratio), names_to = "contrast") |>
+  summarise(mid = median(value), lo = quantile(value, .025), hi = quantile(value, .975),
+            .by = c(decid.index.msq, contrast))
+
+# Age of peak growth; at_limit = share of replicates peaking at either end of the
+# age range (if high, the peak is not identified)
+boot |>
+  left_join(limits, by = join_by(decid.index.msq)) |>
+  slice_max(annual, n = 1, with_ties = FALSE, by = c(func_gp, decid.index.msq, rep)) |>
+  summarise(peak = median(age2), lo = quantile(age2, .025), hi = quantile(age2, .975),
+            at_limit = mean(age2 == max_age | age2 == start_age),
+            .by = c(func_gp, decid.index.msq))
+```
+
+
+# Death
+# In-growth
+
+# Tree level
+# Overyielding - subplot variation
+
+```{r}
+# first identify the mixed plots
+mixed.plot <- site.yr2 %>%
+  filter(decid.index.msq > .2 & decid.index.msq < 0.8)
+
+mixed <- site.yr2 %>%
+  filter(PLOT %in% mixed.plot$PLOT)
+
+# Create subplot deciduous index
+tree.subplot <- trees.4 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH),
+         BA = 0.00007854 * (DBH)^2) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D")) %>%
+  filter(Network == "RSN") %>%
+  filter(DA == 1) %>%
+  group_by(Year, PLOT, SUBP) %>%
+  summarize(biomass = sum(above_dbh_biomass, na.rm = T), ba = sum(BA, na.rm = T), n=n()) %>%
+  ungroup()%>%
+  mutate(biomass_m2_sp = biomass/100, ba_m2_sp = ba/100, dens_sp = n/100) %>%
+  select(-c(biomass, ba, n))
+
+subplot_traj <- trees.4 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH),
+         BA = 0.00007854 * (DBH)^2) %>%
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid_Broad", "Conifer")) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D", "TRM1")) %>%
+  filter(Network == "RSN") %>%
+  filter(DA == 1) %>%
+  group_by(Year, PLOT, SUBP, func_gp) %>%
+  summarize(biomass = sum(above_dbh_biomass), ba = sum(BA), n=n()) %>%
+  ungroup()%>%
+  mutate(biomass_m2_sp = biomass/100, ba_m2_sp = ba/100, dens_sp = n/100) %>%
+  select(-c(biomass, ba, n)) %>%
+  pivot_wider(id_cols = c(Year, PLOT, SUBP),
+              names_from = func_gp,
+              values_from = c(dens_sp, ba_m2_sp, biomass_m2_sp),
+              names_glue = "{func_gp}_{.value}") %>%
+  mutate(across(ends_with(c("_dens_sp", "_ba_m2_sp", "biomass_m2_sp")), ~replace_na(.x, 0))) %>% 
+  mutate(rel_dens_decid = Decid_Broad_dens_sp/(Decid_Broad_dens_sp + Conifer_dens_sp), 
+         rel_biomass_decid = Decid_Broad_biomass_m2_sp/(Decid_Broad_biomass_m2_sp + Conifer_biomass_m2_sp), 
+         decid.index.msq.sp = (rel_dens_decid + rel_biomass_decid)/2) %>%
+  select(-c(rel_dens_decid, rel_biomass_decid)) %>%
+  mutate(decid.index.msq.sp = replace_na(decid.index.msq.sp, 0))%>%
+  select(c(Year, PLOT, SUBP, decid.index.msq.sp)) %>%
+  filter(PLOT %in% mixed$PLOT) %>%
+  left_join(mixed) %>%
+  filter(age2>26)
+
+# summarize the variability
+glimpse(subplot_traj)
+
+sp.sum <- subplot_traj %>%
+  ungroup()%>%
+  group_by(Year, PLOT, decid.index.msq, age2, age_class) %>%
+  summarize(min = min(decid.index.msq.sp), median = median(decid.index.msq.sp), mean=mean(decid.index.msq.sp), max = max(decid.index.msq.sp)) %>%
+  mutate(range = max - min) %>%
+  filter(age2>26)
+
+# range
+ggplot(sp.sum, aes(decid.index.msq, range, color = mean, group = PLOT))+
+  geom_point()+
+  theme_bw(base_size = 16)
+  
+```

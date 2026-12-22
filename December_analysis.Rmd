@@ -159,14 +159,78 @@ site.yr <- tree.sum %>%
 
 ```
 
+# SPECIES LEVEL SUMMARY
+```{r}
+# create a dataframe that has the deciduous index, plot and age
+# for sites that only have one interval, need
+# live trees
+# tree.summary.species2 <- trees.2 %>%
+#   mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH)) %>%
+#   left_join(ages) %>%
+#   filter(DA!=0) %>%
+#   mutate(area.sampled = Plot.Area.M2 * sampled_plots_period, 
+#          BA = 0.00007854 * (DBH)^2) %>%
+#   group_by(SPECIES,Year, PLOT, area.sampled) %>%
+#   summarize(n = n(), mean_dbh = mean(DBH, na.rm = T), sd_dbh = sd(DBH, na.rm=T), se_dbh = sd(DBH, na.rm = T)/sqrt(n()), 
+#             ba = sum(BA, na.rm = T), mean_above_bio = sum(above_dbh_biomass, na.rm = TRUE)) %>%  
+#   ungroup() %>%
+#   mutate(across(where(is.numeric), \(x) replace_na(x, 0))) %>%
+#   mutate(dens = n/area.sampled, ba_m2 = ba/area.sampled, agb_m2 = mean_above_bio/area.sampled) %>%
+#   pivot_wider(id_cols = c(Year, PLOT, area.sampled),
+#               names_from = SPECIES,
+#               values_from = c(dens, mean_dbh, se_dbh, sd_dbh, ba_m2, agb_m2),
+#               names_glue = "{SPECIES}_{.value}") %>%
+#   mutate(across(ends_with(c("_dens", "_ba_m2", "mean_dbh", "se_dbh","sd_dbh", "agb_m2")), ~replace_na(.x, 0))) %>%
+#   filter(PLOT %in% c("GSM1", "GSM2", "UP4A", "UP4B", "FP5D", "BCEFM2", "FP5A","NRM1", "NRM2"))
+# 
+# site <- read.csv('/Users/olhajek/Desktop/RSN/RSN_proj/Data/2026 Data/RSN_Site/RSN_Master_Site.csv') %>%
+#   rename(PLOT = sitename) %>%
+#   select(-Year)
+# 
+# xw.data <- left_join(tree.summary.species2, site)
+# 
+# # write.csv(xw.data,'/Users/olhajek/Desktop/RSN/RSN_proj/Data/2026 Data/RSN_Site/summary_XW_sites.csv', row.names = F)
+# 
+# xw.sites <- read.csv('/Users/olhajek/Desktop/RSN/RSN_proj/Data/2026 Data/RSN_Site/summary_XW_sites.csv') %>%
+#   rename(age_class = age)
+#   
+# 
+# xw.sites2 <- left_join(xw.sites, ages)
+# 
+# thaw_depth <- read.csv("/Users/olhajek/Downloads/605_RSN_ActiveLayerDepths_2021.csv") %>%
+#   filter(site %in% c("GSM1", "GSM2", "UP4A", "UP4B", "FP5D", "BCEFM2", "FP5A","NRM1", "NRM2")) %>%
+#   mutate(meas.year = year(mdy(date))) %>%
+#   group_by(meas.year, site) %>%
+#   summarize(mean_depth = mean(depth), sd_depth = sd(depth)) %>%
+#   ungroup() %>%
+#   group_by(site) %>%
+#   summarize(avg_thaw_depth = mean(mean_depth),
+#             sd_thaw_depth = sd(mean_depth),
+#             oldest_thaw_depth = first(mean_depth, order_by = meas.year),
+#             oldest_date = min(meas.year),
+#             newest_thaw_depth = last(mean_depth, order_by = meas.year),
+#             newest_date = max(meas.year)) %>%
+#   rename(PLOT = site)
+# glimpse(thaw_depth)
+# 
+# xw.sites3 <- left_join(xw.sites2, thaw_depth)
+
+
+# write.csv(xw.sites3,'/Users/olhajek/Desktop/RSN/RSN_proj/Data/2026 Data/RSN_Site/summary_XW_sites.csv', row.names = F)
+
+
+```
+
+
+
 # Abby sites
 ```{r}
-abby <- c("DCY15", "DCY16", "BDI3", "GRI7", "MDI4", "WDI5", "WDI6", "DCY17", "GRI6", "GRI2", "GRI3", "UP1C", "BFY1")
-
-site.yr.ah <- site.yr %>%
-  filter(PLOT %in% abby)
-unique(site.yr.ah$PLOT)
-site.yr <- site.yr.ah
+# abby <- c("DCY15", "DCY16", "BDI3", "GRI7", "MDI4", "WDI5", "WDI6", "DCY17", "GRI6", "GRI2", "GRI3", "UP1C", "BFY1")
+# 
+# site.yr.ah <- site.yr %>%
+#   filter(PLOT %in% abby)
+# unique(site.yr.ah$PLOT)
+# site.yr <- site.yr.ah
 ```
 
 
@@ -1641,6 +1705,377 @@ ggplot(slopes, aes(est, fct_rev(SPECIES), color = scale)) +
 ```
 
 
+# Growth model
+```{r}
+
+growth.df <- full_join(t1, t2, by = c("PLOT", "year0", "Year", "UniqueID", "area.sampled", "SPECIES")) |>
+  mutate(
+    growth  = abg2 - abg1, 
+    SUBP = as.integer(str_split_i(UniqueID, "_", 2))
+  ) %>%
+  mutate(
+    interval  = Year - year0, midyear = round(year0 + (interval/2)),
+    across(c(growth), \(x) x / interval, .names = "{.col}_ann")) %>%
+  filter(!is.na(growth)) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D", "TRM1")) %>%
+  filter(growth > 0)%>%
+  #mutate(growth = ifelse(growth = 0, 0.001, growth))%>%
+  mutate(rgr = (log(abg2)-log(abg1))/interval)
+
+subplot.overall <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH),
+         BA = 0.00007854 * (DBH)^2) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D", "TRM1")) %>%
+  filter(Network == "RSN") %>%
+  filter(DA == 1) %>%
+  group_by(Year, PLOT, SUBP) %>%
+  summarize(biomass = sum(above_dbh_biomass, na.rm = T), ba = sum(BA, na.rm = T), n=n()) %>%
+  ungroup()%>%
+  mutate(biomass_m2 = biomass/100, ba_m2 = ba/100, dens= n/100)  %>%
+  ungroup() %>%
+  select(-c(biomass,ba,n))
+
+subplot_traj2 <- trees.2 %>%
+  mutate(above_dbh_biomass = allom.dbh(SPECIES, DBH),
+         BA = 0.00007854 * (DBH)^2) %>%
+  mutate(func_gp = ifelse(SPECIES %in% decid, "Decid_Broad", "Conifer")) %>%
+  filter(PLOT %!in% c("BDI5", "BDI6", "FP5C", "FP5A", "FP5D", "TRM1")) %>%
+  filter(Network == "RSN") %>%
+  filter(DA == 1) %>%
+  group_by(Year, PLOT, SUBP, func_gp) %>%
+  summarize(biomass = sum(above_dbh_biomass), ba = sum(BA), n=n()) %>%
+  ungroup()%>%
+  mutate(biomass_m2_sp = biomass/100, ba_m2_sp = ba/100, dens_sp = n/100) %>%
+  select(-c(biomass, ba, n)) %>%
+  pivot_wider(id_cols = c(Year, PLOT, SUBP),
+              names_from = func_gp,
+              values_from = c(dens_sp, ba_m2_sp, biomass_m2_sp),
+              names_glue = "{func_gp}_{.value}") %>%
+  mutate(across(ends_with(c("_dens_sp", "_ba_m2_sp", "biomass_m2_sp")), ~replace_na(.x, 0))) %>% 
+  mutate(rel_dens_decid = Decid_Broad_dens_sp/(Decid_Broad_dens_sp + Conifer_dens_sp), 
+         rel_biomass_decid = Decid_Broad_biomass_m2_sp/(Decid_Broad_biomass_m2_sp + Conifer_biomass_m2_sp), 
+         decid.index.msq.sp = (rel_dens_decid + rel_biomass_decid)/2) %>%
+  select(-c(rel_dens_decid, rel_biomass_decid)) %>%
+  mutate(decid.index.msq.sp = replace_na(decid.index.msq.sp, 0))%>%
+  select(c(Year, PLOT, SUBP, decid.index.msq.sp)) 
+
+subplot <- left_join(subplot.overall, subplot_traj2)
+
+# merge the whole dataset
+growth.df2 <- left_join(growth.df, subplot) %>%
+  mutate(row = case_when(
+           SUBP %in% c(1,2,3,4) ~ 1, 
+           SUBP %in% c(6,7,8,9) ~ 2,
+           TRUE ~ 3
+         ),
+         column = case_when(
+           SUBP %in% c(1,9,11) ~ 1, 
+           SUBP %in% c(2,8,12) ~ 2,
+           SUBP %in% c(3,7,13) ~ 3,
+           TRUE ~ 4
+         ))
+
+
+library(glmmTMB)
+
+growth.df3 <- growth.df2 %>% mutate(pos = numFactor(column, row),
+                    grp = factor(paste(PLOT, midyear))) %>%
+  left_join(ages) %>%
+  mutate(age2 = Year - age) %>%
+  #filter(age2 < 85) %>%
+  filter(SPECIES %in% c("BETNEO", "PICMAR", "PICGLA", "POPTRE")) %>%
+  filter(growth < 5000) %>%
+    mutate(ba_ha = ba_m2 * 10000,
+         across(c(ba_ha, decid.index.msq.sp, age2, age, midyear),
+                \(x) as.numeric(scale(x)), .names = "{.col}_s")) %>%
+  mutate(log_dbh1_s = as.numeric(scale(log(dbh1)))) %>%
+  mutate(ba_rgr = (log(ba2) - log(ba1))/interval) %>%
+  mutate(SPECIES = as.factor(SPECIES))
+
+# drivers
+drivers <- read.csv('/Users/olhajek/Desktop/RSN/RSN_proj/Data/2026 Data/RSN_Site/RSN_Climate_Site_characteristcs.csv') 
+
+growth.df3 <- left_join(growth.df3, drivers) %>%
+  mutate(CMI_s = scale(CMI))
+
+ggplot(growth.df3, aes(rgr))+
+  geom_histogram()+
+facet_wrap(~SPECIES)
+
+ggplot(growth.df3, aes(CMI))+
+  geom_histogram()+
+facet_wrap(~SPECIES)
+
+ggplot(growth.df3, aes(decid.index.msq.sp))+
+  geom_histogram()+
+facet_wrap(~SPECIES)
+
+
+m2 <- glmmTMB(rgr ~ (ba_ha_s + decid.index.msq.sp_s) * SPECIES + midyear_s + age_s + log_dbh1_s + 
+                (1 | PLOT/SUBP) +
+                exp(pos + 0 | grp),
+              data = growth.df3)
+
+summary(m2)
+
+m3 <- glmmTMB(rgr ~ (ba_ha_s + decid.index.msq.sp_s) * SPECIES + midyear_s + age_s + 
+                (1 | PLOT/SUBP) +
+                exp(pos + 0 | grp),family = t_family(),
+              data = growth.df3)
+
+summary(m3)
+
+anova(m2, m3)
+
+ggplot(growth.df3, aes(dbh1, rgr))+
+  geom_point(alpha = 0.2)+
+  theme_bw()+
+  facet_wrap(~SPECIES)
+
+ggplot(growth.df3, aes(age2, dbh1))+
+  geom_point(alpha = 0.2)+
+  theme_bw()+
+  facet_wrap(~SPECIES)
+
+m4 <- glmmTMB(rgr ~ (ba_ha_s + decid.index.msq.sp_s + CMI_s) * SPECIES + age_s + age2_s + log_dbh1_s + topo_moist_PC1 + 
+                (1 | PLOT/SUBP) +
+                exp(pos + 0 | grp), family = Gamma(link = "log"),
+              data = growth.df3)
+
+
+summary(m4)
+
+emtrends(m4, ~ SPECIES, var = "decid.index.msq.sp_s") %>% test()  # log-scale slopes with SEs
+emtrends(m4, ~ SPECIES, var = "ba_ha_s") %>% test()
+DHARMa::simulateResiduals(m_final) %>% plot()
+
+res <- DHARMa::simulateResiduals(m_final)
+
+# find which predictor drives the bias
+DHARMa::plotResiduals(res, form = growth.df3$log_dbh1_s)
+DHARMa::plotResiduals(res, form = growth.df3$age_s)
+DHARMa::plotResiduals(res, form = growth.df3$SPECIES)
+
+
+
+
+```
+
+
+```{r}
+library(ggeffects)
+
+# store original mean/sd for back-transforming
+sc <- growth.df3 %>%
+  summarize(across(c(ba_ha, decid.index.msq.sp),
+                   list(m = \(x) mean(x, na.rm = TRUE), s = \(x) sd(x, na.rm = TRUE))))
+
+pred_decid <- predict_response(m5, terms = c("decid.index.msq.sp_s [all]", "SPECIES")) %>%
+  as_tibble() %>%
+  mutate(x = x * sc$decid.index.msq.sp_s + sc$decid.index.msq.sp_m)
+
+pred_ba <- predict_response(m5, terms = c("ba_ha_s [all]", "SPECIES")) %>%
+  as_tibble() %>%
+  mutate(x = x * sc$ba_ha_s + sc$ba_ha_m)
+
+plot_pred <- function(d, xlab) {
+  ggplot(d, aes(x, predicted, color = group, fill = group)) +
+    geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.2, color = NA) +
+    geom_line(linewidth = 1) +
+    labs(x = xlab, y = "Predicted RGR", color = "Species", fill = "Species") +
+    theme_classic()
+}
+
+library(patchwork)
+plot_pred(pred_decid, "Deciduous index") | plot_pred(pred_ba, "Basal area (m²/ha)")  # needs patchwork
+
+growth.df3  %>%
+  ggplot(aes(age2, rgr)) +
+  geom_point(alpha = 0.05) + geom_smooth() +
+  facet_wrap(~ SPECIES)
+```
+
+```{r}
+growth.sub <- growth.df3 %>%
+  mutate(decid = SPECIES %in% c("BETNEO", "POPTRE")) %>%                      # m² per tree
+  group_by(PLOT, SUBP, midyear) %>%
+  mutate(ba_decid_nbr = (sum(ba2 * decid) - ba2 * decid) / 100 * 1e4,
+         ba_conif_nbr = (sum(ba2 * !decid) - ba2 * !decid) / 100
+         * 1e4) %>%
+  ungroup()
+cor(growth.sub$ba_decid_nbr, growth.sub$ba_conif_nbr)
+
+m_comp <- glmmTMB(rgr ~ (ba_decid_nbr + ba_conif_nbr) * SPECIES +
+                    log_dbh1_s + age2_s + 
+                    (1 | PLOT/SUBP) + exp(pos + 0 | grp) + (1 | PLOT:SUBP:UniqueID),
+                  family = Gamma(link = "log"), data = growth.sub)
+m_comp_t <- update(m_comp, . ~ . + (1 | PLOT:SUBP:UniqueID))
+anova(m_comp, m_comp_t)   # LRT is conservative here (variance on boundary)
+diagnose(m_comp_t)        # check for singular fit / non-PD Hessian
+VarCorr(m_comp_t)
+# Did adding the tree term change your inference?
+bind_rows(
+  broom.mixed::tidy(m_comp,   effects = "fixed") |> mutate(model = "no tree"),
+  broom.mixed::tidy(m_comp_t, effects = "fixed") |> mutate(model = "tree")
+) |>
+  filter(str_detect(term, "ba_")) |>
+  select(model, term, estimate, std.error, p.value)
+
+# Residual check
+DHARMa::simulateResiduals(m_comp_t) |> plot()
+
+# Optional: is SUBP redundant with the spatial term?
+m_comp_t2 <- update(m_comp_t, . ~ . - (1 | PLOT/SUBP) + (1 | PLOT))
+anova(m_comp_t2, m_comp_t)
+
+summary(m_comp)
+performance::r2_nakagawa(m_comp)
+
+# effect of each competitor type, per species
+emtrends(m_comp, ~ SPECIES, var = "ba_decid_nbr") %>% test()
+emtrends(m_comp, ~ SPECIES, var = "ba_conif_nbr") %>% test()
+
+growth.sub |> 
+  summarise(min = min(rgr), q01 = quantile(rgr, 0.01), 
+            n_tiny = sum(rgr < 1e-3), n = n())
+
+m_comp2 <- update(m_comp, . ~ . - (ba_decid_nbr + ba_conif_nbr) * SPECIES +
+                    (ba_m2 + ba_decid_nbr) * SPECIES)
+
+var_f  <- var(as.vector(model.matrix(m_comp) %*% fixef(m_comp)$cond))
+vc     <- VarCorr(m_comp)$cond
+var_re <- attr(vc$`SUBP:PLOT`, "stddev")^2 + attr(vc$PLOT, "stddev")^2 +
+          attr(vc$grp, "stddev")[1]^2
+var_d  <- trigamma(1 / sigma(m_comp)^2)   # Gamma, log link
+
+c(R2_marginal    = var_f / (var_f + var_re + var_d),
+  R2_conditional = (var_f + var_re) / (var_f + var_re + var_d))
+
+m_comp_t2 <- glmmTMB(
+  rgr ~ (ba_decid_nbr + ba_conif_nbr) * SPECIES +
+    log_dbh1_s + age2_s +
+    (1 | PLOT) +                       # plot intercept
+    exp(pos + 0 | grp) +               # spatially correlated subplot effects
+    (1 | PLOT:SUBP:UniqueID),          # tree intercept (repeated intervals)
+  family = Gamma(link = "log"), data = growth.sub
+)
+
+library(DHARMa)
+anova(m_comp_t2, m_comp_t)   # does the SUBP nugget add anything?
+m_cond <- m_comp_t2
+set_simcodes(m_cond$obj, val = "fix")
+res_c <- simulateResiduals(m_cond, n = 500)
+
+plot(res_c)
+plotResiduals(res_c, growth.sub$SPECIES)
+
+m_comp_t3 <- update(m_comp_t2, dispformula = ~ SPECIES)
+anova(m_comp_t2, m_comp_t3)
+
+m_final <- update(m_comp_t3, . ~ . - (1 | PLOT) + (1 | PLOT/SUBP))
+anova(m_comp_t3, m_final)
+
+# Per-species CV
+
+tibble(SPECIES = levels(growth.sub$SPECIES)) |>
+  mutate(cv = predict(m_final, newdata = pick(everything()) |> 
+                        mutate(across(c(ba_decid_nbr, ba_conif_nbr, log_dbh1_s, age2_s), ~ 0)),
+                      type = "disp", re.form = NA))
+
+diag_df <- growth.sub |>
+  mutate(
+    mu    = predict(m_final, type = "response"),
+    shape = 1 / predict(m_final, type = "disp")^2,
+    z     = qnorm(pgamma(rgr, shape = shape, rate = shape / mu))
+  )
+
+ggplot(diag_df, aes(sample = z)) + stat_qq(alpha = 0.2) + stat_qq_line(colour = "red")
+ggplot(diag_df, aes(SPECIES, z)) + geom_boxplot()
+
+
+m_final <- glmmTMB(
+  rgr ~ (ba_decid_nbr + ba_conif_nbr) * SPECIES +
+    log_dbh1_s + age2_s +
+    (1 | PLOT/SUBP) +                  # plot + subplot nugget
+    exp(pos + 0 | grp) +               # spatially correlated subplot effects
+    (1 | PLOT:SUBP:UniqueID),          # tree (repeated intervals)
+  dispformula = ~ SPECIES,             # species-specific CV
+  family = Gamma(link = "log"),
+  data = growth.sub
+)
+
+summary(m_final)
+
+# effect of each competitor type, per species
+emtrends(m_final, ~ SPECIES, var = "ba_decid_nbr") %>% test()
+emtrends(m_final, ~ SPECIES, var = "ba_conif_nbr") %>% test()
+
+# 1. Within each species, do conifer and deciduous effects differ?
+library(marginaleffects)
+avg_slopes(m_final, variables = c("ba_decid_nbr", "ba_conif_nbr"),
+           by = "SPECIES", type = "link",
+           hypothesis = "b5 - b1 = 0")  # adjust indices after viewing avg_slopes() output
+
+# 2. Put effects on a realistic scale: predicted RGR change across the IQR of neighbour BA
+growth.sub |> summarise(across(c(ba_decid_nbr, ba_conif_nbr), IQR))
+
+sl <- avg_slopes(m_final, variables = c("ba_decid_nbr", "ba_conif_nbr"),
+                 by = "SPECIES", type = "link")
+sl   # confirm order: conif × 4 species, then decid × 4
+
+M <- rbind(-diag(4), diag(4))                     # decid − conif, per species
+colnames(M) <- c("BETNEO", "PICGLA", "PICMAR", "POPTRE")
+
+avg_slopes(m_final, variables = c("ba_decid_nbr", "ba_conif_nbr"),
+           by = "SPECIES", type = "link", hypothesis = M)
+```
+
+#could try adding in climate stuff...
+
+# Try jsut the mixed sites in this model
+```{r}
+mixed.df <- growth.sub %>%
+  filter(PLOT %in% mixed.plot$PLOT)
+
+m_final.sub <- glmmTMB(
+  rgr ~ (ba_decid_nbr + ba_conif_nbr) * SPECIES +
+    log_dbh1_s + age2_s +
+    (1 | PLOT/SUBP) +                  # plot + subplot nugget
+    exp(pos + 0 | grp) +               # spatially correlated subplot effects
+    (1 | PLOT:SUBP:UniqueID),          # tree (repeated intervals)
+  dispformula = ~ SPECIES,             # species-specific CV
+  family = Gamma(link = "log"),
+  data = mixed.df
+)
+
+summary(m_final.sub)
+
+# effect of each competitor type, per species
+emtrends(m_final.sub, ~ SPECIES, var = "ba_decid_nbr") %>% test()
+emtrends(m_final.sub, ~ SPECIES, var = "ba_conif_nbr") %>% test()
+
+
+
+
+growth.wb <- growth.sub |>
+  group_by(PLOT) |>
+  mutate(across(c(ba_decid_nbr, ba_conif_nbr),
+                list(plot = mean, within = ~ .x - mean(.x)))) |>
+  ungroup()
+
+
+m_wb <- update(m_final,
+  . ~ . - (ba_decid_nbr + ba_conif_nbr) * SPECIES +
+    (ba_decid_nbr_plot + ba_decid_nbr_within +
+     ba_conif_nbr_plot + ba_conif_nbr_within) * SPECIES,
+  data = growth.wb)
+
+emtrends(m_wb, ~ SPECIES, var = "ba_decid_nbr_within") |> test()
+emtrends(m_wb, ~ SPECIES, var = "ba_decid_nbr_plot")   |> test()
+```
+
+
+
 
 # Need to update TRM1 - remove the sites, BDI5, BDI6
 # for some of the sites, i think if it wasn't found then there is a 0 which affects some of teh mortality
@@ -1653,5 +2088,7 @@ comp.check <- comp %>%
   mutate(sum = growth + recruit - mort, diff = sum - net) %>%
   filter(diff > 0.01 | diff < -0.01)
 ```
+
+
 
 
